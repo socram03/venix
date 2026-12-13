@@ -1,5 +1,5 @@
 export default {
-  description: "Cycle through recent messages with Cmd/Ctrl+Up and Cmd/Ctrl+Down to reply or edit quickly",
+  description: "Double-click messages or use Cmd/Ctrl+Up/Down to reply or edit quickly",
   version: "1.0.0",
   author: "socram03",
   platform: "desktop",

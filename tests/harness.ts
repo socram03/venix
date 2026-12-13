@@ -62,6 +62,8 @@ export interface LoadedPluginHarness {
   openedUrls: string[];
   composerInserts: string[];
   composerInsertResult: boolean;
+  activeChannel: string | null;
+  composerText: string | null;
   triggeredActions: { messageId: string; action: "reply" | "edit" }[];
   triggerActionResult: boolean;
   favoriteEmojiSets: string[][];
@@ -69,10 +71,19 @@ export interface LoadedPluginHarness {
   betterUploadEnabled: boolean;
   codeHighlightConfigs: unknown[];
   shortcuts: { key: string; ctrl?: boolean; shift?: boolean; alt?: boolean; run(): void }[];
-  localMessages: { id: string; channelId: string; content: string; author?: string }[];
+  localMessages: {
+    id: string;
+    channelId: string;
+    content: string;
+    author?: string;
+    authorId?: string;
+    username?: string;
+    avatar?: string | null;
+    bot?: boolean;
+  }[];
   updatedLocalMessages: Record<string, unknown>[];
   deletedLocalMessages: { channelId: string; id: string }[];
-  apiCalls: { method: string; path: string }[];
+  apiCalls: { method: string; path: string; body?: unknown }[];
   menuActions: Parameters<NonNullable<Phoenix.Ui["addMenuAction"]>>[0][];
   messageActions: Parameters<Phoenix.Ui["addMessageAction"]>[0][];
   messageAccessories: {
@@ -89,6 +100,11 @@ export interface LoadedPluginHarness {
     options: Parameters<Phoenix.Ui["addComposerButton"]>[0];
     patches: Phoenix.ButtonPatch[];
   }[];
+  serverListButtons: {
+    options: Parameters<NonNullable<Phoenix.Ui["addServerListButton"]>>[0];
+    patches: Phoenix.ButtonPatch[];
+  }[];
+  uiEvents: { event: string; handler: (ev: Phoenix.ViewEvent) => boolean | void }[];
   commands: Parameters<Phoenix.Commands["register"]>[0][];
   sendInterceptors: Parameters<Phoenix.Messages["onSend"]>[0][];
   requestHooks: {
@@ -126,6 +142,11 @@ function createPhoenixCacheDb(): Database {
   db.run("CREATE TABLE channels (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
   db.run("CREATE TABLE messages (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
   db.run("CREATE TABLE users (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  db.run("CREATE TABLE members (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  db.run("CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  db.run("CREATE TABLE read_states (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  db.run("CREATE TABLE user_guild_settings (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
+  db.run("CREATE TABLE channel_access (k TEXT PRIMARY KEY, v BLOB NOT NULL)");
   return db;
 }
 
@@ -177,7 +198,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
   const localMessages: LoadedPluginHarness["localMessages"] = [];
   const updatedLocalMessages: Record<string, unknown>[] = [];
   const deletedLocalMessages: { channelId: string; id: string }[] = [];
-  const apiCalls: { method: string; path: string }[] = [];
+  const apiCalls: { method: string; path: string; body?: unknown }[] = [];
   const apiRoutes = new Map<string, MockApiResponse>();
   const menuActions: LoadedPluginHarness["menuActions"] = [];
   const messageActions: LoadedPluginHarness["messageActions"] = [];
@@ -186,6 +207,8 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
   const profileSections: LoadedPluginHarness["profileSections"] = [];
   const profileTabs: LoadedPluginHarness["profileTabs"] = [];
   const composerButtons: LoadedPluginHarness["composerButtons"] = [];
+  const serverListButtons: LoadedPluginHarness["serverListButtons"] = [];
+  const uiEvents: LoadedPluginHarness["uiEvents"] = [];
   const commands: LoadedPluginHarness["commands"] = [];
   const sendInterceptors: LoadedPluginHarness["sendInterceptors"] = [];
   const requestHooks: LoadedPluginHarness["requestHooks"] = [];
@@ -210,6 +233,9 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       info() {},
       warn() {},
       error() {},
+    },
+    async sleep(ms: number) {
+      await Bun.sleep(ms);
     },
     settings: {
       define(schema: Record<string, { default?: unknown; onChange?: (v: unknown) => void }>) {
@@ -276,6 +302,26 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
               json: () => JSON.parse(serialized),
             };
           },
+          async post(path: string, body?: unknown) {
+            apiCalls.push({ method: "POST", path, body });
+            const hit = apiRoutes.get(`POST ${path}`) ?? apiRoutes.get(path);
+            if (!hit) {
+              return {
+                status: 204,
+                ok: true,
+                text: () => "",
+                json: () => null,
+              };
+            }
+            const serialized =
+              typeof hit.body === "string" ? hit.body : JSON.stringify(hit.body);
+            return {
+              status: hit.status,
+              ok: hit.status >= 200 && hit.status < 300,
+              text: () => serialized,
+              json: () => (serialized ? JSON.parse(serialized) : null),
+            };
+          },
           onRequest(
             filter: Phoenix.RequestFilter,
             handler: LoadedPluginHarness["requestHooks"][number]["handler"],
@@ -313,6 +359,10 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
               channelId,
               content,
               author: options?.author,
+              authorId: options?.authorId,
+              username: options?.username,
+              avatar: options?.avatar,
+              bot: options?.bot,
             });
             return id;
           },
@@ -422,12 +472,46 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
           },
         );
       },
+      addServerListButton(
+        options: Parameters<NonNullable<Phoenix.Ui["addServerListButton"]>>[0],
+      ) {
+        const entry = { options, patches: [] as Phoenix.ButtonPatch[] };
+        serverListButtons.push(entry);
+        return Object.assign(
+          () => {
+            const idx = serverListButtons.indexOf(entry);
+            if (idx >= 0) serverListButtons.splice(idx, 1);
+          },
+          {
+            update(patch: Phoenix.ButtonPatch) {
+              entry.patches.push(patch);
+            },
+          },
+        );
+      },
+      onEvent(
+        event: string,
+        handler: (ev: Phoenix.ViewEvent) => boolean | void,
+      ) {
+        const entry = { event, handler };
+        uiEvents.push(entry);
+        return () => {
+          const idx = uiEvents.indexOf(entry);
+          if (idx >= 0) uiEvents.splice(idx, 1);
+        };
+      },
       copy(text: string) {
         copied.push(text);
       },
       insertComposer(text: string) {
         composerInserts.push(text);
         return harness.composerInsertResult;
+      },
+      getActiveChannel() {
+        return harness.activeChannel;
+      },
+      getComposerText() {
+        return harness.composerText;
       },
       triggerMessageAction(messageId: string, action: "reply" | "edit") {
         triggeredActions.push({ messageId, action });
@@ -510,6 +594,8 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     openedUrls,
     composerInserts,
     composerInsertResult: true,
+    activeChannel: null,
+    composerText: null,
     triggeredActions,
     triggerActionResult: true,
     favoriteEmojiSets,
@@ -528,6 +614,8 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     profileSections,
     profileTabs,
     composerButtons,
+    serverListButtons,
+    uiEvents,
     commands,
     sendInterceptors,
     requestHooks,

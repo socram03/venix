@@ -1303,8 +1303,16 @@ declare namespace Phoenix {
   }
 
   interface LocalOptions {
-    /// Shown as the sender, "Phoenix" by default.
+    /// Shown as the sender's display name, "Phoenix" by default.
     author?: string;
+    /// Optional snowflake id for the sender (defaults to `"0"`).
+    authorId?: string;
+    /// Optional username for the sender (defaults to `author`).
+    username?: string;
+    /// Optional Discord avatar hash for `authorId`.
+    avatar?: string | null;
+    /// Whether to display the APP/BOT badge (defaults to `true`).
+    bot?: boolean;
     guildId?: string;
     embeds?: Embed[];
   }
@@ -1460,6 +1468,35 @@ declare namespace Phoenix {
   /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
   /// in its server and channel, `color` the text markdown leaves alone; Desktop Phoenix draws it,
   /// and runtimes without it show the text as it is.
+  interface RenderedCardImage {
+    uri: string;
+    width?: number;
+    height?: number;
+  }
+
+  /// Native GPUI message-quote card rendered under a message row on Desktop Phoenix.
+  interface RenderedCard {
+    headerServer?: string;
+    headerChannel?: string;
+    headerIconUri?: string;
+    author: string;
+    authorColor?: number;
+    avatarUri?: string;
+    roleIconUri?: string;
+    tag?: string;
+    tagIconUri?: string;
+    badge?: string;
+    timestamp?: string;
+    body?: string;
+    markup?: boolean;
+    guildId?: string;
+    images?: RenderedCardImage[];
+    chips?: string[];
+    footer?: string;
+    footerIconUri?: string;
+    jumpUrl?: string;
+  }
+
   type Rendered =
     | string
     | {
@@ -1469,6 +1506,8 @@ declare namespace Phoenix {
         textColor?: number;
         icons?: RenderedIcon[];
         markup?: boolean;
+        card?: RenderedCard;
+        cards?: RenderedCard[];
       }
     | null
     | undefined
@@ -1796,6 +1835,11 @@ declare namespace Phoenix {
     /// Inserts `text` into the active channel's message composer box. Returns `true` if the edit
     /// landed, or `false` when no composer is active or the hook is unavailable on this build.
     insertComposer?(text: string): boolean;
+    /// Returns the currently open channel's snowflake id, or `null` when none is selected.
+    getActiveChannel?(): string | null;
+    /// Returns the live text currently typed in the active channel's message composer box, or
+    /// `null` when unavailable on this build. Desktop only.
+    getComposerText?(): string | null;
     /// Triggers Discord's native `"reply"` or `"edit"` action on a rendered message row in the
     /// active chat pane. Desktop only; returns `false` when the row is not drawn or the hook is
     /// unavailable on this build.

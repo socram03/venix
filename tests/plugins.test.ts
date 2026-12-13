@@ -15,8 +15,8 @@ const EXPECTED_PLUGINS = [
   "mutual-group-dms",
   "no-screenshare-preview",
   "preview-message",
-  "quick-mention",
   "quick-reply",
+  "read-all",
   "shiki-codeblocks",
   "show-connections",
   "valid-reply",
@@ -140,39 +140,64 @@ describe("force-owner-crown", () => {
 });
 
 describe("preview-message", () => {
-  test("composer toggle intercepts next send and /preview renders local message", () => {
+  test("composer button previews draft immediately as current user without intercepting sends", async () => {
     const h = loadBuiltPlugin("preview-message");
     const button = h.composerButtons[0]!;
-    const onSend = h.sendInterceptors[0]!;
     const cmd = h.commands[0]!;
 
+    // Never intercepts real sends (avoids Clyde delivery errors).
+    expect(h.sendInterceptors).toHaveLength(0);
+
+    const ch = "400000000000000001";
+    h.activeChannel = ch;
+    h.composerText = "**bold preview**";
+    h.db.run("INSERT INTO meta (k, v) VALUES (?, ?)", [
+      "me",
+      JSON.stringify({
+        id: "100000000000000001",
+        username: "socram03",
+        global_name: "Socram03",
+        avatar: "abc123avatar",
+      }),
+    ]);
+
     const ctx: Phoenix.UiContext = {
-      channelId: "400000000000000001",
-      currentUserId: "999",
+      channelId: ch,
+      currentUserId: "100000000000000001",
       reply: () => "",
     };
 
-    // Pass-through when preview mode is off.
-    expect(onSend("hello world", ctx)).toBeUndefined();
-    expect(h.localMessages).toHaveLength(0);
+    // Background multi-account READY must never override active meta 'me'.
+    h.emitGateway("ready", {
+      user: {
+        id: "999999999999999999",
+        username: "other_account",
+        global_name: "OtherAccount",
+        avatar: "wrongavatar",
+      },
+    });
 
-    // Enable preview mode and send.
+    // Single click immediately posts ephemeral local preview as current user.
     button.options.onPress(ctx);
-    expect(onSend("**bold preview**", ctx)).toBe(false);
+    await Bun.sleep(10);
     expect(h.localMessages).toHaveLength(1);
     expect(h.localMessages[0]?.content).toBe("**bold preview**");
-
-    // One-shot turned preview mode back off.
-    expect(onSend("real send", ctx)).toBeUndefined();
+    expect(h.localMessages[0]?.author).toBe("Socram03");
+    expect(h.localMessages[0]?.authorId).toBe("100000000000000001");
+    expect(h.localMessages[0]?.username).toBe("socram03");
+    expect(h.localMessages[0]?.avatar).toBe("abc123avatar");
+    expect(h.localMessages[0]?.bot).toBe(false);
 
     // /preview replaces previous preview in same channel.
     cmd.execute("second preview", {
       ...ctx,
       options: { content: "second preview" },
     });
+    await Bun.sleep(10);
     expect(h.deletedLocalMessages).toHaveLength(1);
     expect(h.localMessages).toHaveLength(2);
     expect(h.localMessages[1]?.content).toBe("second preview");
+    expect(h.localMessages[1]?.bot).toBe(false);
 
     // Dismiss action only visible on preview messages.
     const dismiss = h.messageActions[0]!;
@@ -186,22 +211,81 @@ describe("preview-message", () => {
 });
 
 describe("message-link-embeds", () => {
-  test("resolves cached links from SQLite without API calls and fetches uncached links once", async () => {
+  test("renders linked messages as native GPUI cards with origin server role color, nick, avatar, clan tag, codeblocks, and images", async () => {
     const h = loadBuiltPlugin("message-link-embeds");
     const acc = h.messageAccessories[0]!;
 
+    const guildId = "100000000000000001";
     const ch1 = "500000000000000001";
     const msg1 = "600000000000000001";
     const ch2 = "500000000000000002";
     const msg2 = "600000000000000002";
 
+    h.db.run("INSERT INTO guilds (k, v) VALUES (?, ?)", [
+      pad(guildId),
+      JSON.stringify({
+        id: guildId,
+        properties: { name: "Seyfert", icon: "guildicon1" },
+        roles: [
+          { id: "r1", position: 2, color: 0x3498db, icon: null },
+          { id: "r2", position: 5, color: 0xe74c3c, icon: "roleicon2" },
+        ],
+      }),
+    ]);
+    h.db.run("INSERT INTO members (k, v) VALUES (?, ?)", [
+      `${pad(guildId)}:${pad("111")}`,
+      JSON.stringify({
+        nick: "Socram (Server)",
+        avatar: "srvav111",
+        roles: ["r1", "r2"],
+      }),
+    ]);
+    h.db.run("INSERT INTO users (k, v) VALUES (?, ?)", [
+      pad("111"),
+      JSON.stringify({
+        id: "111",
+        username: "marcos",
+        global_name: "Marcos",
+        avatar: "av111",
+        primary_guild: {
+          identity_guild_id: "999",
+          identity_enabled: true,
+          tag: "CLIP",
+          badge: "clipbadge",
+        },
+      }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(guildId)}:${pad(ch1)}`,
+      JSON.stringify({ id: ch1, guild_id: guildId, name: "general" }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(guildId)}:${pad(ch2)}`,
+      JSON.stringify({ id: ch2, guild_id: guildId, name: "dev" }),
+    ]);
     h.db.run("INSERT INTO messages (k, v) VALUES (?, ?)", [
       `${pad(ch1)}:${pad(msg1)}`,
       JSON.stringify({
         id: msg1,
         channel_id: ch1,
-        content: "cached hello from sqlite",
-        author: { id: "111", username: "marcos", global_name: "Marcos" },
+        content: "```ts\nconst ok = true;\n```",
+        author: { id: "111", username: "marcos", global_name: "Marcos", avatar: "av111" },
+        attachments: [
+          {
+            id: "att1",
+            filename: "shot.png",
+            content_type: "image/png",
+            width: 1200,
+            height: 800,
+            url: "https://cdn.discordapp.com/attachments/1/2/shot.png",
+          },
+          {
+            id: "att2",
+            filename: "spec.pdf",
+            size: 2048,
+            url: "https://cdn.discordapp.com/attachments/1/2/spec.pdf",
+          },
+        ],
       }),
     ]);
 
@@ -212,31 +296,68 @@ describe("message-link-embeds", () => {
           id: msg2,
           channel_id: ch2,
           content: "fetched from discord api",
-          author: { id: "222", username: "emilio", global_name: "Emilio" },
+          author: { id: "222", username: "emilio", global_name: "Emilio", avatar: null, bot: true },
         },
       ],
     });
 
-    const rendered = await acc.options.render({
-      channelId: ch1,
-      currentUserId: "999",
-      messageId: "600000000000000099",
-      message: {
-        id: "600000000000000099",
+    const sourceMsgId = "600000000000000099";
+    h.db.run("INSERT INTO messages (k, v) VALUES (?, ?)", [
+      `${pad(ch1)}:${pad(sourceMsgId)}`,
+      JSON.stringify({
+        id: sourceMsgId,
         channel_id: ch1,
-        content: `check https://discord.com/channels/100000000000000001/${ch1}/${msg1} and https://canary.discord.com/channels/100000000000000001/${ch2}/${msg2}`,
+        content: `check https://discord.com/channels/${guildId}/${ch1}/${msg1} and https://canary.discord.com/channels/${guildId}/${ch2}/${msg2}`,
         author: { id: "333", username: "viewer", discriminator: "0", avatar: null },
-      } as Phoenix.Message,
+      }),
+    ]);
+
+    // Simulate Desktop Sunbird: channelId is null and message is omitted.
+    const rendered = await acc.options.render({
+      channelId: null,
+      currentUserId: null,
+      messageId: sourceMsgId,
       reply: () => "",
     });
+    expect(rendered && typeof rendered === "object" && "cards" in rendered).toBe(true);
+    const cards = (rendered as { cards: Phoenix.RenderedCard[] }).cards;
+    expect(cards).toHaveLength(2);
+    expect(cards[0]?.author).toBe("Socram (Server)");
+    expect(cards[0]?.authorColor).toBe(0xffe74c3c);
+    expect(cards[0]?.avatarUri).toBe(
+      `https://cdn.discordapp.com/guilds/${guildId}/users/111/avatars/srvav111.png?size=64`,
+    );
+    expect(cards[0]?.roleIconUri).toBe(
+      "https://cdn.discordapp.com/role-icons/r2/roleicon2.png?size=32",
+    );
+    expect(cards[0]?.tag).toBe("CLIP");
+    expect(cards[0]?.tagIconUri).toBe(
+      "https://cdn.discordapp.com/clan-badges/999/clipbadge.png?size=32",
+    );
+    expect(cards[0]?.body).toBe("```ts\nconst ok = true;\n```");
+    expect(cards[0]?.markup).toBe(true);
+    expect(cards[0]?.guildId).toBe(guildId);
+    expect(cards[0]?.images).toEqual([
+      {
+        uri: "https://cdn.discordapp.com/attachments/1/2/shot.png",
+        width: 1200,
+        height: 800,
+      },
+    ]);
+    expect(cards[0]?.chips).toEqual(["spec.pdf (2.0 KB)"]);
+    expect(cards[0]?.headerServer).toBe("Seyfert");
+    expect(cards[0]?.headerChannel).toBe("general");
+    expect(cards[0]?.headerIconUri).toBe(
+      `https://cdn.discordapp.com/icons/${guildId}/guildicon1.png?size=32`,
+    );
+    expect(cards[0]?.jumpUrl).toBe(`discord://-/channels/${guildId}/${ch1}/${msg1}`);
 
-    expect(rendered && typeof rendered === "object" ? rendered.markup : false).toBe(true);
-    const text = rendered && typeof rendered === "object" ? rendered.text ?? "" : "";
-    expect(text).toContain("Marcos");
-    expect(text).toContain("cached hello from sqlite");
-    expect(text).toContain("Emilio");
-    expect(text).toContain("fetched from discord api");
-    expect(text).toContain(`<#${ch2}>`);
+    expect(cards[1]?.author).toBe("Emilio");
+    expect(cards[1]?.badge).toBe("APP");
+    expect(cards[1]?.body).toBe("fetched from discord api");
+    expect(cards[1]?.headerServer).toBe("Seyfert");
+    expect(cards[1]?.headerChannel).toBe("dev");
+    expect(h.updatedLocalMessages).toHaveLength(0);
     // Only the uncached message hit the API.
     expect(h.apiCalls).toHaveLength(1);
     expect(h.apiCalls[0]?.path).toBe(`/channels/${ch2}/messages?limit=1&around=${msg2}`);
@@ -451,39 +572,6 @@ describe("mutual-group-dms", () => {
   });
 });
 
-describe("quick-mention", () => {
-  test("inserts <@id> into composer and falls back to clipboard when unavailable", () => {
-    const h = loadBuiltPlugin("quick-mention");
-    expect(h.menuActions).toHaveLength(1);
-    expect(h.messageActions).toHaveLength(1);
-
-    h.menuActions[0]!.onPress?.({
-      target: "user",
-      id: "123456789012345678",
-      userId: "123456789012345678",
-      currentUserId: "999",
-    });
-    expect(h.composerInserts).toEqual(["<@123456789012345678> "]);
-    expect(h.copied).toEqual([]);
-
-    h.composerInsertResult = false;
-    h.messageActions[0]!.onPress?.({
-      channelId: "1",
-      currentUserId: "999",
-      messageId: "2",
-      message: {
-        id: "2",
-        channel_id: "1",
-        author: { id: "888888888888888888", username: "bob", discriminator: "0", avatar: null },
-      } as Phoenix.Message,
-      reply: () => "",
-    });
-    expect(h.copied).toEqual(["<@888888888888888888> "]);
-
-    h.unload();
-  });
-});
-
 describe("quick-reply", () => {
   test("cycles recent channel messages on Cmd/Ctrl+Up and Cmd/Ctrl+Down", async () => {
     const h = loadBuiltPlugin("quick-reply");
@@ -493,6 +581,11 @@ describe("quick-reply", () => {
     const m2 = "900000000000000002";
     const m3 = "900000000000000003";
 
+    h.activeChannel = ch;
+    h.db.run("INSERT INTO meta (k, v) VALUES (?, ?)", [
+      "me",
+      JSON.stringify({ id: me, username: "socram03" }),
+    ]);
     h.db.run("INSERT INTO messages (k, v) VALUES (?, ?)", [
       `${pad(ch)}:${pad(m1)}`,
       JSON.stringify({ id: m1, channel_id: ch, author: { id: me } }),
@@ -506,10 +599,10 @@ describe("quick-reply", () => {
       JSON.stringify({ id: m3, channel_id: ch, author: { id: "200000000000000003" } }),
     ]);
 
-    // Tracker learns active channel & currentUserId.
+    // Simulate Desktop Sunbird where accessory ctx omits channelId & currentUserId.
     h.messageAccessories[0]!.options.render({
-      channelId: ch,
-      currentUserId: me,
+      channelId: null,
+      currentUserId: null,
       messageId: m3,
       reply: () => "",
     });
@@ -536,7 +629,105 @@ describe("quick-reply", () => {
     await Bun.sleep(10);
     expect(h.triggeredActions[3]).toEqual({ messageId: m1, action: "edit" });
 
+    // Double-click replies to others' messages and edits own messages.
+    const dbl = h.uiEvents.find((e) => e.event === "rowDoubleTap")!;
+    expect(dbl).toBeDefined();
+    const pressed: string[] = [];
+    dbl.handler({
+      node: 0,
+      event: "rowDoubleTap",
+      payload: null,
+      accessibilityId: null,
+      messageId: m2,
+      channelId: ch,
+      currentUserId: me,
+      message: { id: m2, channel_id: ch, author: { id: "200000000000000002" } } as Phoenix.Message,
+      press: (a) => pressed.push(a),
+    });
+    dbl.handler({
+      node: 0,
+      event: "rowDoubleTap",
+      payload: null,
+      accessibilityId: null,
+      messageId: m1,
+      channelId: ch,
+      currentUserId: me,
+      message: { id: m1, channel_id: ch, author: { id: me } } as Phoenix.Message,
+      press: (a) => pressed.push(a),
+    });
+    expect(pressed).toEqual(["reply", "edit"]);
+
     h.unload();
+  });
+});
+
+describe("read-all", () => {
+  test("marks unread servers as read via ack-bulk while respecting blacklist, muted, and DM settings", async () => {
+    const h = loadBuiltPlugin("read-all");
+    const btn = h.serverListButtons[0]!;
+    expect(btn.options.label).toBe("Read All");
+
+    const g1 = "100000000000000001";
+    const g2 = "100000000000000002";
+    const g3 = "100000000000000003";
+    const c1 = "200000000000000001";
+    const c2 = "200000000000000002";
+    const c3 = "200000000000000003";
+    const dm = "200000000000000099";
+
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g1)}:${pad(c1)}`,
+      JSON.stringify({ id: c1, guild_id: g1, last_message_id: "500" }),
+    ]);
+    h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+      pad(c1),
+      JSON.stringify({ ack_message_id: "400", mention_count: 0 }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g2)}:${pad(c2)}`,
+      JSON.stringify({ id: c2, guild_id: g2, last_message_id: "600" }),
+    ]);
+    h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+      pad(c2),
+      JSON.stringify({ ack_message_id: "500", mention_count: 1 }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g3)}:${pad(c3)}`,
+      JSON.stringify({ id: c3, guild_id: g3, last_message_id: "700" }),
+    ]);
+    h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+      pad(c3),
+      JSON.stringify({ ack_message_id: "650", mention_count: 0 }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad("0")}:${pad(dm)}`,
+      JSON.stringify({ id: dm, type: 1, last_message_id: "800" }),
+    ]);
+    h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+      pad(dm),
+      JSON.stringify({ ack_message_id: "700", mention_count: 1 }),
+    ]);
+    h.db.run("INSERT INTO user_guild_settings (k, v) VALUES (?, ?)", [
+      pad(g3),
+      JSON.stringify({ guild_id: g3, muted: true }),
+    ]);
+
+    h.setSetting("includeMuted", false);
+    h.setSetting("blacklistedGuildIds", g2);
+
+    btn.options.onPress();
+    await Bun.sleep(15);
+
+    expect(h.apiCalls).toHaveLength(1);
+    expect(h.apiCalls[0]?.method).toBe("POST");
+    expect(h.apiCalls[0]?.path).toBe("/read-states/ack-bulk");
+    expect(h.apiCalls[0]?.body).toEqual({
+      read_states: [{ channel_id: c1, message_id: "500", read_state_type: 0 }],
+    });
+    expect(h.toasts[0]).toBe("Marked 1 server as read (1 blacklisted, 1 muted skipped)");
+
+    h.unload();
+    expect(h.serverListButtons).toHaveLength(0);
   });
 });
 
