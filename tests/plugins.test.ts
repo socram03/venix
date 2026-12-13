@@ -629,33 +629,8 @@ describe("quick-reply", () => {
     await Bun.sleep(10);
     expect(h.triggeredActions[3]).toEqual({ messageId: m1, action: "edit" });
 
-    // Double-click replies to others' messages and edits own messages.
-    const dbl = h.uiEvents.find((e) => e.event === "rowDoubleTap")!;
-    expect(dbl).toBeDefined();
-    const pressed: string[] = [];
-    dbl.handler({
-      node: 0,
-      event: "rowDoubleTap",
-      payload: null,
-      accessibilityId: null,
-      messageId: m2,
-      channelId: ch,
-      currentUserId: me,
-      message: { id: m2, channel_id: ch, author: { id: "200000000000000002" } } as Phoenix.Message,
-      press: (a) => pressed.push(a),
-    });
-    dbl.handler({
-      node: 0,
-      event: "rowDoubleTap",
-      payload: null,
-      accessibilityId: null,
-      messageId: m1,
-      channelId: ch,
-      currentUserId: me,
-      message: { id: m1, channel_id: ch, author: { id: me } } as Phoenix.Message,
-      press: (a) => pressed.push(a),
-    });
-    expect(pressed).toEqual(["reply", "edit"]);
+    // Double-click is left to Sunbird's built-in taptap plugin.
+    expect(h.uiEvents.find((e) => e.event === "rowDoubleTap")).toBeUndefined();
 
     h.unload();
   });

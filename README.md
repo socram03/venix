@@ -17,7 +17,7 @@ Vencord plugins ported to [Sunbird](https://github.com/sunbird-tools/sunbird) fo
 | `mutual-group-dms` | `gateway` | Lists mutual group DMs on user profiles from Phoenix's local cache. |
 | `no-screenshare-preview` | `discord` | Blocks periodic `POST /streams/*/preview` screenshare thumbnail uploads. |
 | `preview-message` | `gateway`, `messages` | One-click composer button and `/preview` command to send an ephemeral local preview as yourself (requires Sunbird `getComposerText` hook for the button). |
-| `quick-reply` | `gateway` | Double-click messages or use `Cmd/Ctrl+Up/Down` to reply (`Cmd/Ctrl+Shift+Up` or double-click own to edit; requires Sunbird `triggerMessageAction` hook for shortcuts). |
+| `quick-reply` | `gateway` | Cycle recent messages with `Cmd/Ctrl+Up/Down` to reply or `Cmd/Ctrl+Shift+Up` to edit (requires Sunbird `triggerMessageAction` hook; double-click is handled by Sunbird's `taptap` plugin). |
 | `read-all` | `gateway`, `discord` | Adds a **Read All** button under Home in the server list to mark unread servers (and optionally DMs) as read. |
 | `shiki-codeblocks` | none | Truecolor Shiki-style syntax highlighting for chat codeblocks with 10 built-in themes and custom scope colors (requires Sunbird `setCodeHighlightTheme` hook). |
 | `show-connections` | `discord`, `http` | Displays connected accounts on user profiles with Open and Copy actions. |

@@ -8,18 +8,6 @@ interface RecentMessage {
 }
 
 const settings = phoenix.settings.define({
-  doubleClickReply: {
-    type: "switch",
-    title: "Double-click message to reply",
-    description: "Double-click any message in chat to start replying to it",
-    default: true,
-  },
-  doubleClickEditOwn: {
-    type: "switch",
-    title: "Double-click own message to edit",
-    description: "Double-click your own messages to edit them instead of replying",
-    default: true,
-  },
   includeSelf: {
     type: "switch",
     title: "Include your own messages when replying",
@@ -36,7 +24,6 @@ const settings = phoenix.settings.define({
 
 const recentByChannel = new Map<string, RecentMessage[]>();
 let lastChannelId: string | null = null;
-let currentUserId: string | null = null;
 let selectedIndex = -1;
 
 function compareSnowflakesDesc(a: string, b: string): number {
@@ -78,16 +65,12 @@ async function resolveActiveChannel(): Promise<string | null> {
 }
 
 async function resolveCurrentUserId(): Promise<string | null> {
-  if (currentUserId) return currentUserId;
   try {
     const rows = await phoenix.stores.sql<{ v: string }>(
       "SELECT CAST(v AS TEXT) AS v FROM meta WHERE k = 'me' LIMIT 1",
     );
     const parsed = parseJson<{ id?: string }>(rows[0]?.v);
-    if (parsed?.id) {
-      currentUserId = parsed.id;
-      return currentUserId;
-    }
+    if (parsed?.id) return parsed.id;
   } catch (err) {
     phoenix.log.warn("quick-reply: failed to read current user:", err);
   }
@@ -174,7 +157,6 @@ const removeTracker = phoenix.ui.addMessageAccessory({
   placement: "content",
   priority: 100,
   render(ctx) {
-    if (ctx.currentUserId) currentUserId = ctx.currentUserId;
     if (ctx.channelId) {
       if (ctx.channelId !== lastChannelId) {
         lastChannelId = ctx.channelId;
@@ -194,12 +176,6 @@ if (phoenix.gateway.messageCreate) {
     if (msg.channel_id === lastChannelId && selectedIndex >= 0) {
       selectedIndex += 1;
     }
-  });
-}
-
-if (phoenix.gateway.ready) {
-  phoenix.on(phoenix.gateway.ready, (ready) => {
-    if (ready.user?.id) currentUserId = ready.user.id;
   });
 }
 
@@ -228,21 +204,7 @@ const removeEditUp = phoenix.ui.addShortcut?.({
   },
 });
 
-const removeDoubleTap = phoenix.ui.onEvent("rowDoubleTap", (ev) => {
-  if (!ev.press || !ev.messageId) return;
-  if (ev.currentUserId) currentUserId = ev.currentUserId;
-  const meId = ev.currentUserId ?? currentUserId;
-  const authorId = ev.message?.author?.id ?? null;
-  const isOwn = meId !== null && authorId !== null && authorId === meId;
-  if (isOwn && settings.doubleClickEditOwn) {
-    ev.press("edit");
-  } else if (settings.doubleClickReply) {
-    ev.press("reply");
-  }
-});
-
-phoenix.onAccountSwitch((userId) => {
-  currentUserId = userId;
+phoenix.onAccountSwitch(() => {
   lastChannelId = null;
   selectedIndex = -1;
   recentByChannel.clear();
@@ -253,7 +215,6 @@ phoenix.onUnload(() => {
   removeUp?.();
   removeDown?.();
   removeEditUp?.();
-  removeDoubleTap();
   recentByChannel.clear();
   lastChannelId = null;
   selectedIndex = -1;

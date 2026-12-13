@@ -1,6 +1,6 @@
 export default {
-  description: "Double-click messages or use Cmd/Ctrl+Up/Down to reply or edit quickly",
-  version: "1.0.0",
+  description: "Cycle recent messages with Cmd/Ctrl+Up/Down to reply or Cmd/Ctrl+Shift+Up to edit",
+  version: "1.0.1",
   author: "socram03",
   platform: "desktop",
   permissions: ["gateway"],
