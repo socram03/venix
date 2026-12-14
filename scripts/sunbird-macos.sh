@@ -27,7 +27,7 @@
 # groups) can't come along, so the copy may ask you to log in once.
 set -eu
 
-site=${SUNBIRD_SITE:-https://socram03.github.io/sunbird}
+site=${SUNBIRD_SITE:-https://socram03.github.io/venix}
 home="$HOME/Library/Application Support/Sunbird"
 launcher_only=
 channel=${SUNBIRD_CHANNEL:-}

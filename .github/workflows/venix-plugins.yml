@@ -1,0 +1,54 @@
+name: Venix Plugins
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "venix/**"
+      - ".github/workflows/venix-plugins.yml"
+  pull_request:
+    paths:
+      - "venix/**"
+      - ".github/workflows/venix-plugins.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: venix-plugins
+  cancel-in-progress: false
+
+jobs:
+  plugins:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: venix
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+      - run: bun test
+
+      - name: Publish Venix Plugins Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="venix-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.js dist/external.json --clobber
+          else
+            gh release create "$TAG" dist/*.js dist/external.json \
+              --title "Venix Plugins (rolling)" \
+              --notes "Rolling build of Venix JS plugins and external.json repository index." \
+              --latest=false
+          fi

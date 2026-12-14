@@ -1,7 +1,7 @@
 {
-  "venixRepo": "https://github.com/socram03/venix/releases/latest/download/external.json",
+  "venixRepo": "https://github.com/socram03/venix/releases/download/venix-latest/external.json",
   "repos": [
-    "https://github.com/socram03/venix/releases/latest/download/external.json"
+    "https://github.com/socram03/venix/releases/download/venix-latest/external.json"
   ],
   "venixPlugins": [
     "better-upload-button",

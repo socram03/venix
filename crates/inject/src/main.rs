@@ -104,9 +104,9 @@ mod windows {
    } else {
       "sunbird-windows-x86_64.exe"
    };
-   const SITE: &str = "https://socram03.github.io/sunbird";
+   const SITE: &str = "https://socram03.github.io/venix";
    /// The released launchers for this fork.
-   const RELEASES: &str = "https://github.com/socram03/sunbird/releases/latest/download";
+   const RELEASES: &str = "https://github.com/socram03/venix/releases/latest/download";
    const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
       "phoenix-windows-aarch64.dll"
    } else {

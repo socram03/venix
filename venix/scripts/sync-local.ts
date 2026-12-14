@@ -132,9 +132,10 @@ async function main(): Promise<void> {
   const pluginsDir = join(home, "plugins");
   mkdirSync(pluginsDir, { recursive: true });
 
-  // 1. Register Venix external plugin repository in repos.json.
+  // 1. Register Venix external plugin repository in repos.json (and prune legacy pre-monorepo URL).
   const reposPath = join(home, "repos.json");
-  const repos = readJsonOr<string[]>(reposPath, []);
+  const legacyVenixUrl = "https://github.com/socram03/venix/releases/latest/download/external.json";
+  const repos = readJsonOr<string[]>(reposPath, []).filter((url) => url !== legacyVenixUrl);
   for (const url of profile.repos) {
     if (!repos.includes(url)) repos.push(url);
   }

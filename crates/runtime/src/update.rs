@@ -44,11 +44,11 @@ pub const SITE: &str = "https://sunbird.tools/";
 /// The stable channel's assets (fork loader & launcher updates). Every
 /// channel's URL is built from this by [`Channel::assets`]; use [`assets`]
 /// for the running install's.
-pub const ASSETS: &str = "https://socram03.github.io/sunbird/";
+pub const ASSETS: &str = "https://socram03.github.io/venix/";
 /// Upstream official plugin catalog and `.wasm`/`.js` plugin downloads.
 pub const UPSTREAM_ASSETS: &str = "https://assets.sunbird.tools/";
 /// The released Windows launchers for this fork.
-pub const RELEASES: &str = "https://github.com/socram03/sunbird/releases/latest/download/";
+pub const RELEASES: &str = "https://github.com/socram03/venix/releases/latest/download/";
 /// The worker serves `web/discord.json` from main between site releases.
 /// Stable reads it until its archive holds a `discord.json`
 /// ([`discord_builds`]), and stable phones always do

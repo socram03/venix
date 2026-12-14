@@ -1,4 +1,4 @@
-name: Upstream Sync Check
+name: Upstream Sync
 
 on:
   schedule:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: feat/venix-hooks
+          ref: main
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
@@ -31,8 +31,8 @@ jobs:
         with:
           shared-key: venix-upstream-sync
 
-      - name: Fetch upstream and attempt rebase
-        id: rebase
+      - name: Fetch upstream and attempt merge
+        id: sync
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -49,10 +49,9 @@ jobs:
             exit 0
           fi
 
-          git checkout -B feat/venix-hooks HEAD
-          if ! git rebase upstream/main > rebase.log 2>&1; then
+          if ! git merge --no-edit upstream/main > merge.log 2>&1; then
             git status --short > conflicts.txt || true
-            git rebase --abort || true
+            git merge --abort || true
             echo "status=conflict" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -66,29 +65,29 @@ jobs:
             exit 0
           fi
 
-          if ! git push --force-with-lease origin feat/venix-hooks > check.log 2>&1; then
+          if ! git push origin main > check.log 2>&1; then
             echo "status=push-failed" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "status=ready" >> "$GITHUB_OUTPUT"
 
       - name: Trigger release build
-        if: steps.rebase.outputs.status == 'ready'
+        if: steps.sync.outputs.status == 'ready'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run venix-release.yml --ref feat/venix-hooks
+          gh workflow run venix-release.yml --ref main
 
       - name: Report conflict or check failure
-        if: steps.rebase.outputs.status == 'conflict' || steps.rebase.outputs.status == 'check-failed' || steps.rebase.outputs.status == 'push-failed'
+        if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'check-failed' || steps.sync.outputs.status == 'push-failed'
         env:
           GH_TOKEN: ${{ github.token }}
-          STATUS: ${{ steps.rebase.outputs.status }}
-          AHEAD: ${{ steps.rebase.outputs.ahead }}
+          STATUS: ${{ steps.sync.outputs.status }}
+          AHEAD: ${{ steps.sync.outputs.ahead }}
         run: |
           title="Upstream sync failed ($STATUS)"
-          detail=$(tail -n 60 conflicts.txt rebase.log check.log 2>/dev/null || true)
-          body=$(printf "Automatic rebase onto \`sunbird-tools/sunbird\` \`main\` ($AHEAD new commits) stopped with \`$STATUS\`.\n\n\`\`\`\n%s\n\`\`\`\n" "$detail")
+          detail=$(tail -n 60 conflicts.txt merge.log check.log 2>/dev/null || true)
+          body=$(printf "Automatic merge of \`sunbird-tools/sunbird\` \`main\` ($AHEAD new commits) stopped with \`$STATUS\`.\n\n\`\`\`\n%s\n\`\`\`\n" "$detail")
           existing=$(gh issue list --state open --search "Upstream sync failed in:title" --json number --jq '.[0].number // ""')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"

@@ -113,3 +113,9 @@
 !web/plugins/platform-indicators/
 !web/plugins/platform-indicators/*.svg
 !web/plugins/platform-indicators/*.png
+
+!venix/
+!venix/**
+venix/node_modules/
+venix/dist/
+venix/.DS_Store

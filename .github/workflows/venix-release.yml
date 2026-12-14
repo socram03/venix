@@ -3,9 +3,11 @@ name: Venix Fork Release
 on:
   push:
     branches:
-      - feat/venix-hooks
+      - main
     paths-ignore:
       - "**.md"
+      - "venix/**"
+      - ".github/workflows/venix-plugins.yml"
       - ".github/workflows/upstream-sync.yml"
   workflow_dispatch:
 
@@ -160,7 +162,7 @@ jobs:
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "Sunbird Venix Fork ($VERSION)" \
+              --title "Venix Sunbird ($VERSION)" \
               --latest \
               --generate-notes
           fi
