@@ -1,4 +1,4 @@
-<img src="venix/assets/icon.svg" width="64" height="64" alt="venix">
+<img src="venix/assets/icon.png" width="72" height="72" alt="venix">
 
 # venix
 

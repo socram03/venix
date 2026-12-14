@@ -1,4 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#e11d48"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">V</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222630"/>
+      <stop offset="55%" stop-color="#14171f"/>
+      <stop offset="100%" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="leftWing" x1="110" y1="160" x2="245" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b4a"/>
+      <stop offset="48%" stop-color="#f43f5e"/>
+      <stop offset="82%" stop-color="#9333ea"/>
+      <stop offset="100%" stop-color="#5865f2"/>
+    </linearGradient>
+    <linearGradient id="leftFacet" x1="180" y1="205" x2="245" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff7a7a" stop-opacity="0.45"/>
+      <stop offset="60%" stop-color="#7c3aed" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#3b44c6" stop-opacity="0.75"/>
+    </linearGradient>
+    <linearGradient id="rightWing" x1="435" y1="80" x2="215" y2="425" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="22%" stop-color="#fb923c"/>
+      <stop offset="56%" stop-color="#f43f5e"/>
+      <stop offset="82%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#4f60f5"/>
+    </linearGradient>
+    <linearGradient id="rightHighlight" x1="435" y1="80" x2="230" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fffbeb" stop-opacity="0.55"/>
+      <stop offset="45%" stop-color="#fda4af" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="baseFacet" x1="210" y1="422" x2="310" y2="335" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="55%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#7e22ce"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="508" height="508" rx="115" fill="url(#bg)" stroke="url(#rim)" stroke-width="4"/>
+
+  <!-- Left origami wing -->
+  <path d="M76 171 L197 212 L256 326 L206 422 Z" fill="url(#leftWing)"/>
+  <path d="M76 171 L224 274 L256 326 L197 212 Z" fill="#ffffff" fill-opacity="0.14"/>
+  <path d="M188 210 L256 326 L206 422 L198 292 Z" fill="url(#leftFacet)"/>
+
+  <!-- Right rising phoenix feather wing -->
+  <path d="M206 422 L290 206 L436 78 C438 148 418 192 362 242 C386 226 406 213 424 198 C412 268 380 308 332 346 L306 422 Z" fill="url(#rightWing)"/>
+  <!-- Upper feather spine facet -->
+  <path d="M206 422 L290 206 L436 78 C406 142 362 206 320 264 Z" fill="url(#rightHighlight)"/>
+  <!-- Crystalline fold shadows at the base -->
+  <path d="M206 422 L332 346 L306 422 Z" fill="url(#baseFacet)" fill-opacity="0.88"/>
+  <path d="M206 422 L278 364 L306 422 Z" fill="#818cf8" fill-opacity="0.45"/>
 </svg>
