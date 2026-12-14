@@ -1,0 +1,173 @@
+name: Venix Fork Release
+
+on:
+  push:
+    branches:
+      - feat/venix-hooks
+    paths-ignore:
+      - "**.md"
+      - ".github/workflows/upstream-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: venix-fork-release
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: ver
+        run: |
+          ver=$(TZ=UTC0 git log -1 --no-show-signature --format=%cd-%h --date=format-local:%Y.%m.%d.%H%M)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: venix-macos-arm64
+      - name: Build libphoenix.dylib (macOS arm64)
+        env:
+          SUNBIRD_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cargo build --release -p phoenix-loader
+          mkdir -p out
+          cp target/release/libphoenix.dylib out/libphoenix-macos-arm64.dylib
+          codesign --force --sign - out/libphoenix-macos-arm64.dylib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: out/libphoenix-macos-arm64.dylib
+
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: venix-windows-x86_64
+      - name: Build phoenix.dll and sunbird.exe (Windows x86_64)
+        shell: pwsh
+        env:
+          SUNBIRD_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cargo build --release -p phoenix-loader -p phoenix-inject
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\phoenix.dll out\phoenix-windows-x86_64.dll
+          Copy-Item target\release\phoenix-inject.exe out\sunbird-windows-x86_64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x86_64
+          path: |
+            out/phoenix-windows-x86_64.dll
+            out/sunbird-windows-x86_64.exe
+
+  publish:
+    needs: [meta, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Assemble Pages site and verify markers
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, shutil, zlib
+
+          version = os.environ["VERSION"]
+          marker = f"phoenix-version:{version};".encode()
+
+          site = pathlib.Path("site")
+          plugins = site / "plugins"
+          plugins.mkdir(parents=True, exist_ok=True)
+          (site / ".nojekyll").write_text("")
+
+          release_dir = pathlib.Path("release-assets")
+          release_dir.mkdir(parents=True, exist_ok=True)
+
+          loaders = {
+              "libphoenix-macos-arm64.dylib": pathlib.Path("artifacts/macos-arm64/libphoenix-macos-arm64.dylib"),
+              "phoenix-windows-x86_64.dll": pathlib.Path("artifacts/windows-x86_64/phoenix-windows-x86_64.dll"),
+          }
+          launchers = {
+              "sunbird-windows-x86_64.exe": pathlib.Path("artifacts/windows-x86_64/sunbird-windows-x86_64.exe"),
+              "sunbird-macos.sh": pathlib.Path("scripts/sunbird-macos.sh"),
+          }
+
+          loader_crcs = {}
+          for name, src in loaders.items():
+              data = src.read_bytes()
+              assert marker in data, f"{name} is missing marker {marker!r}"
+              loader_crcs[name] = zlib.crc32(data) & 0xFFFFFFFF
+              shutil.copy2(src, plugins / name)
+              shutil.copy2(src, release_dir / name)
+
+          launcher_crcs = {}
+          for name, src in launchers.items():
+              data = src.read_bytes()
+              launcher_crcs[name] = zlib.crc32(data) & 0xFFFFFFFF
+              shutil.copy2(src, release_dir / name)
+              if name.endswith(".sh"):
+                  shutil.copy2(src, plugins / name)
+
+          manifest = {
+              "loader": version,
+              "loader_crcs": loader_crcs,
+              "launcher_crcs": launcher_crcs,
+              "plugins": {},
+              "wasm_plugins": {},
+              "plugin_versions": {},
+          }
+          text = json.dumps(manifest, indent=2) + "\n"
+          (site / "version.json").write_text(text)
+          (release_dir / "version.json").write_text(text)
+
+          print(text)
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Sunbird Venix Fork ($VERSION)" \
+              --latest \
+              --generate-notes
+          fi
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v5
