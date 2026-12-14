@@ -2,17 +2,29 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "shared/**"
+      - "scripts/build.ts"
+      - "types/**"
+      - "package.json"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
+        description: "Release tag (defaults to latest)"
+        required: false
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: venix-release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -29,15 +41,27 @@ jobs:
       - run: bun run build
       - run: bun test
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="latest"
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.js dist/external.json --clobber
+            gh release edit "$TAG" --latest
           else
             gh release create "$TAG" dist/*.js dist/external.json \
-              --title "$TAG" \
+              --title "Venix ($TAG)" \
+              --latest \
               --generate-notes
           fi

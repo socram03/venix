@@ -1,0 +1,45 @@
+{
+  "venixRepo": "https://github.com/socram03/venix/releases/latest/download/external.json",
+  "repos": [
+    "https://github.com/socram03/venix/releases/latest/download/external.json"
+  ],
+  "venixPlugins": [
+    "better-upload-button",
+    "copy-user-urls",
+    "favorite-emoji-first",
+    "fix-images-quality",
+    "force-owner-crown",
+    "message-link-embeds",
+    "mutual-group-dms",
+    "no-screenshare-preview",
+    "preview-message",
+    "quick-reply",
+    "read-all",
+    "shiki-codeblocks",
+    "show-connections",
+    "valid-reply"
+  ],
+  "officialWasmPlugins": [
+    "anonymise-file-names",
+    "clear-urls",
+    "double-click-voice-channel",
+    "fix-embeds",
+    "gif-paste",
+    "hide-composer-buttons",
+    "message-logger",
+    "more-quick-reactions",
+    "no-ads",
+    "reverse-image-search",
+    "show-timeout-duration",
+    "taptap"
+  ],
+  "pluginsJson": {
+    "settings": {
+      "shiki-codeblocks": {
+        "theme": "tokyo-night"
+      }
+    },
+    "staff": true,
+    "remote_shell": true
+  }
+}
