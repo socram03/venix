@@ -57,6 +57,11 @@ export interface LoadedPluginHarness {
   db: Database;
   settingsValues: Record<string, unknown>;
   setSetting(key: string, value: unknown): void;
+  pressSettingButton(key: string): void;
+  storageData: Map<string, unknown>;
+  enqueuedEvents: { event: string; payload: unknown }[];
+  sheets: Parameters<Phoenix.Ui["showSheet"]>[0][];
+  nextSheetPick: number;
   copied: string[];
   toasts: string[];
   openedUrls: string[];
@@ -185,6 +190,10 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
   const db = createPhoenixCacheDb();
   const settingsValues: Record<string, unknown> = {};
   const settingOnChange = new Map<string, (v: unknown) => void>();
+  const settingButtons = new Map<string, () => void>();
+  const storageData = new Map<string, unknown>();
+  const enqueuedEvents: { event: string; payload: unknown }[] = [];
+  const sheets: Parameters<Phoenix.Ui["showSheet"]>[0][] = [];
   const copied: string[] = [];
   const toasts: string[] = [];
   const openedUrls: string[] = [];
@@ -222,6 +231,8 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     ready: { __event: "ready" },
     messageCreate: { __event: "messageCreate" },
     messageUpdate: { __event: "messageUpdate" },
+    messageDelete: { __event: "messageDelete" },
+    messageDeleteBulk: { __event: "messageDeleteBulk" },
     guildCreate: { __event: "guildCreate" },
     guildUpdate: { __event: "guildUpdate" },
   };
@@ -237,12 +248,32 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     async sleep(ms: number) {
       await Bun.sleep(ms);
     },
+    storage: {
+      get(key: string) {
+        return storageData.get(key);
+      },
+      set(key: string, value: unknown) {
+        storageData.set(key, value);
+      },
+      delete(key: string) {
+        storageData.delete(key);
+      },
+      keys() {
+        return [...storageData.keys()];
+      },
+    },
     settings: {
-      define(schema: Record<string, { default?: unknown; onChange?: (v: unknown) => void }>) {
+      define(
+        schema: Record<
+          string,
+          { default?: unknown; onChange?: (v: unknown) => void; onPress?: () => void }
+        >,
+      ) {
         const proxy: Record<string, unknown> = {};
         for (const [key, spec] of Object.entries(schema)) {
           settingsValues[key] = spec.default;
           if (spec.onChange) settingOnChange.set(key, spec.onChange);
+          if (spec.onPress) settingButtons.set(key, spec.onPress);
           Object.defineProperty(proxy, key, {
             enumerable: true,
             get: () => settingsValues[key],
@@ -269,6 +300,10 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       list.push(hooks);
       gatewayHooks.set(sig.__event, list);
     },
+    enqueue(sig: { __event: string }, payload: unknown) {
+      if (!hasGateway) throw new Error("Missing gateway permission");
+      enqueuedEvents.push({ event: sig.__event, payload });
+    },
     stores: hasGateway
       ? {
           async sql(query: string, ...args: unknown[]) {
@@ -282,6 +317,14 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       : undefined,
     discord: hasDiscord
       ? {
+          async me() {
+            return {
+              id: "999999999999999999",
+              username: "socram",
+              discriminator: "0",
+              avatar: null,
+            };
+          },
           async get(path: string) {
             apiCalls.push({ method: "GET", path });
             const hit = apiRoutes.get(path);
@@ -555,6 +598,10 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       toast(text: string) {
         toasts.push(text);
       },
+      async showSheet(options: Parameters<Phoenix.Ui["showSheet"]>[0]) {
+        sheets.push(options);
+        return harness.nextSheetPick;
+      },
       openUrl(url: string) {
         const isDiscordUrl =
           url.startsWith("discord://") ||
@@ -589,6 +636,13 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       settingsValues[key] = value;
       settingOnChange.get(key)?.(value);
     },
+    pressSettingButton(key) {
+      settingButtons.get(key)?.();
+    },
+    storageData,
+    enqueuedEvents,
+    sheets,
+    nextSheetPick: -1,
     copied,
     toasts,
     openedUrls,

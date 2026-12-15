@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -149,7 +150,8 @@ async function main(): Promise<void> {
   }
   writeJson(sourcesPath, sources);
 
-  // 3. Install/update Venix JS bundles (from local dist/ if built, else GitHub Release).
+  // 3. Install/update Venix JS bundles (from local dist/ if built, else GitHub Release),
+  // and remove any superseded `.wasm` copy of the same plugin name.
   const distDir = join(root, "dist");
   for (const name of profile.venixPlugins) {
     const localBundle = join(distDir, `${name}.js`);
@@ -160,6 +162,10 @@ async function main(): Promise<void> {
       const url = profile.venixRepo.replace(/external\.json$/, `${name}.js`);
       const bytes = await fetchBytes(url);
       writeFileSync(dest, bytes);
+    }
+    const supersededWasm = join(pluginsDir, `${name}.wasm`);
+    if (existsSync(supersededWasm) && !profile.officialWasmPlugins.includes(name)) {
+      unlinkSync(supersededWasm);
     }
   }
 

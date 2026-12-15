@@ -12,6 +12,7 @@ const EXPECTED_PLUGINS = [
   "fix-images-quality",
   "force-owner-crown",
   "message-link-embeds",
+  "message-logger",
   "mutual-group-dms",
   "no-screenshare-preview",
   "preview-message",
@@ -838,5 +839,290 @@ describe("shiki-codeblocks", () => {
 
     h.unload();
     expect(h.codeHighlightConfigs).toHaveLength(0);
+  });
+});
+
+describe("message-logger", () => {
+  test("logs deletes in Vencord text/overlay styles, toggles highlight, and clears per-message and per-channel without dialogs", async () => {
+    const h = loadBuiltPlugin("message-logger");
+    expect([...h.banner.permissions].sort()).toEqual(["discord", "gateway", "messages"]);
+
+    const [deletedAcc, editsAcc] = h.messageAccessories;
+    expect(deletedAcc).toBeDefined();
+    expect(editsAcc).toBeDefined();
+
+    // Receive normal user message + bot message
+    h.runGatewayBeforeHooks("messageCreate", {
+      id: "1300000000000000010",
+      channel_id: "500000000000000001",
+      guild_id: "700000000000000001",
+      content: "secret message",
+      timestamp: "2026-12-15T10:00:00.000Z",
+      edited_timestamp: null,
+      author: { id: "111111111111111111", username: "alice", discriminator: "0", avatar: null },
+      attachments: [],
+    });
+    h.runGatewayBeforeHooks("messageCreate", {
+      id: "1300000000000000011",
+      channel_id: "500000000000000001",
+      guild_id: "700000000000000001",
+      content: "bot msg",
+      timestamp: "2026-12-15T10:00:01.000Z",
+      edited_timestamp: null,
+      author: { id: "222222222222222222", username: "bot", discriminator: "0", avatar: null, bot: true },
+      attachments: [],
+    });
+
+    // Deleting normal message drops gateway delete; deleting bot message passes through (ignoreBots=true)
+    const delUser = h.runGatewayBeforeHooks("messageDelete", {
+      id: "1300000000000000010",
+      channel_id: "500000000000000001",
+      guild_id: "700000000000000001",
+    });
+    expect(delUser).toBe(false);
+
+    // Default Vencord deleteStyle = "text" (red textColor, no background tint, no clutter label)
+    const renderedText = deletedAcc!.options.render({
+      messageId: "1300000000000000010",
+      channelId: "500000000000000001",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    }) as Record<string, unknown>;
+    expect(renderedText.text).toBe("");
+    expect(renderedText.textColor).toBe(0xfff04747);
+    expect(renderedText.tint).toBeUndefined();
+
+    // Switching deleteStyle to "overlay" applies row tint
+    h.setSetting("deleteStyle", "overlay");
+    const renderedOverlay = deletedAcc!.options.render({
+      messageId: "1300000000000000010",
+      channelId: "500000000000000001",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    }) as Record<string, unknown>;
+    expect(renderedOverlay.tint).toBe(0xfff23f43);
+
+    // Toggle Deleted Highlight hides & restores highlight
+    const toggleAction = h.messageActions.find((a) => a.label === "Toggle Deleted Highlight")!;
+    expect(
+      toggleAction.visible?.({
+        messageId: "1300000000000000010",
+        channelId: "500000000000000001",
+        currentUserId: "999999999999999999",
+        reply: () => "",
+      }),
+    ).toBe(true);
+    toggleAction.onPress?.({
+      messageId: "1300000000000000010",
+      channelId: "500000000000000001",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    });
+    expect(
+      deletedAcc!.options.render({
+        messageId: "1300000000000000010",
+        channelId: "500000000000000001",
+        currentUserId: "999999999999999999",
+        reply: () => "",
+      }),
+    ).toBeNull();
+
+    // GET /channels/:id/messages re-injects kept deleted message in matching page window
+    const pageRes = await h.triggerResponseHooks(
+      "GET",
+      "/channels/500000000000000001/messages?limit=50",
+      200,
+      [
+        {
+          id: "1300000000000000020",
+          channel_id: "500000000000000001",
+          content: "newer message",
+          timestamp: "2026-12-15T10:05:00.000Z",
+          author: { id: "111111111111111111", username: "alice", discriminator: "0", avatar: null },
+          attachments: [],
+        },
+      ],
+    );
+    const mergedIds = (pageRes.body as { id: string }[]).map((m) => m.id);
+    expect(mergedIds).toEqual(["1300000000000000020", "1300000000000000010"]);
+
+    // Clear Message History removes deleted message immediately via enqueue(messageDelete)
+    const clearAction = h.messageActions.find((a) => a.label === "Clear Message History")!;
+    clearAction.onPress?.({
+      messageId: "1300000000000000010",
+      channelId: "500000000000000001",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    });
+    expect(h.enqueuedEvents).toContainEqual({
+      event: "messageDelete",
+      payload: {
+        id: "1300000000000000010",
+        channel_id: "500000000000000001",
+        guild_id: "700000000000000001",
+      },
+    });
+
+    // Bot delete passes through synchronously without needing cache hydration
+    const delBot = h.runGatewayBeforeHooks("messageDelete", {
+      id: "1300000000000000011",
+      channel_id: "500000000000000001",
+    });
+    expect(delBot).not.toBe(false);
+
+    // Unseen bot delete loaded only in SQLite cache hydrates and retroactively removes
+    const botKey = `${pad("500000000000000001")}:${pad("1300000000000000012")}`;
+    h.db
+      .query("INSERT INTO messages (k, v) VALUES (?, ?)")
+      .run(
+        botKey,
+        JSON.stringify({
+          id: "1300000000000000012",
+          channel_id: "500000000000000001",
+          content: "cached bot msg",
+          timestamp: "2026-12-15T10:00:02.000Z",
+          author: { id: "222222222222222222", username: "bot", discriminator: "0", avatar: null, bot: true },
+          attachments: [],
+        }),
+      );
+    h.runGatewayBeforeHooks("messageDelete", {
+      id: "1300000000000000012",
+      channel_id: "500000000000000001",
+    });
+    await Bun.sleep(10);
+    expect(h.enqueuedEvents.some((e) => (e.payload as { id?: string }).id === "1300000000000000012")).toBe(true);
+
+    h.unload();
+  });
+
+  test("tracks inline edits, preserves removed attachments, opens edit history sheet, and clears channel log", async () => {
+    const h = loadBuiltPlugin("message-logger");
+    const [, editsAcc] = h.messageAccessories;
+
+    h.runGatewayBeforeHooks("messageCreate", {
+      id: "1300000000000000050",
+      channel_id: "500000000000000002",
+      guild_id: "700000000000000001",
+      content: "first draft",
+      timestamp: "2026-12-15T11:00:00.000Z",
+      edited_timestamp: null,
+      author: { id: "111111111111111111", username: "alice", discriminator: "0", avatar: null },
+      attachments: [
+        {
+          id: "800000000000000001",
+          filename: "proof.png",
+          size: 1234,
+          url: "https://cdn.discordapp.com/attachments/1/2/proof.png",
+          proxy_url: "https://media.discordapp.net/attachments/1/2/proof.png",
+        },
+      ],
+    });
+
+    // Edit text and remove attachment
+    const updated = h.runGatewayBeforeHooks("messageUpdate", {
+      id: "1300000000000000050",
+      channel_id: "500000000000000002",
+      guild_id: "700000000000000001",
+      content: "second draft",
+      timestamp: "2026-12-15T11:00:00.000Z",
+      edited_timestamp: "2026-12-15T11:02:00.000Z",
+      author: { id: "111111111111111111", username: "alice", discriminator: "0", avatar: null },
+      attachments: [],
+    }) as { attachments: { id: string }[] };
+
+    // Removed attachment is preserved on the updated payload
+    expect(updated.attachments.map((a) => a.id)).toEqual(["800000000000000001"]);
+
+    // Inline edit accessory renders previous content + removed attachment with markup
+    const rendered = editsAcc!.options.render({
+      messageId: "1300000000000000050",
+      channelId: "500000000000000002",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    }) as { text: string; markup: boolean; color: number };
+    expect(rendered.markup).toBe(true);
+    expect(rendered.text).toContain("first draft");
+    expect(rendered.text).toContain("edited <t:");
+    expect(rendered.text).toContain("proof.png");
+
+    // View Edit History sheet shows Original + Current + Removed attachment
+    const viewAction = h.messageActions.find((a) => a.label === "View Edit History")!;
+    h.nextSheetPick = 1; // Copy Original
+    viewAction.onPress?.({
+      messageId: "1300000000000000050",
+      channelId: "500000000000000002",
+      currentUserId: "999999999999999999",
+      reply: () => "",
+    });
+    await Bun.sleep(10);
+    expect(h.sheets).toHaveLength(1);
+    expect(h.sheets[0]!.text).toContain("first draft");
+    expect(h.sheets[0]!.text).toContain("second draft");
+    expect(h.copied).toEqual(["first draft"]);
+
+    // Channel context menu "Clear Message Log" clears live message edit history without deleting the message
+    const channelClear = h.menuActions.find(
+      (a) => a.target === "channel" && a.label === "Clear Message Log",
+    )!;
+    expect(
+      channelClear.visible?.({
+        target: "channel",
+        id: "500000000000000002",
+        channelId: "500000000000000002",
+        currentUserId: "999999999999999999",
+      }),
+    ).toBe(true);
+    channelClear.onPress?.({
+      target: "channel",
+      id: "500000000000000002",
+      channelId: "500000000000000002",
+      currentUserId: "999999999999999999",
+    });
+    expect(
+      editsAcc!.options.render({
+        messageId: "1300000000000000050",
+        channelId: "500000000000000002",
+        currentUserId: "999999999999999999",
+        reply: () => "",
+      }),
+    ).toBeNull();
+    expect(h.enqueuedEvents).toHaveLength(0);
+    expect(h.updatedLocalMessages).toContainEqual({
+      id: "1300000000000000050",
+      channel_id: "500000000000000002",
+      attachments: [],
+    });
+
+    h.unload();
+  });
+
+  test("bulk delete drops kept ids and forwards ignored channel/user ids", () => {
+    const h = loadBuiltPlugin("message-logger");
+    h.setSetting("ignoreUsers", "333333333333333333");
+
+    h.runGatewayBeforeHooks("messageCreate", {
+      id: "1300000000000000090",
+      channel_id: "500000000000000003",
+      content: "keep me",
+      timestamp: "2026-12-15T12:00:00.000Z",
+      author: { id: "111111111111111111", username: "alice", discriminator: "0", avatar: null },
+      attachments: [],
+    });
+    h.runGatewayBeforeHooks("messageCreate", {
+      id: "1300000000000000091",
+      channel_id: "500000000000000003",
+      content: "ignore me",
+      timestamp: "2026-12-15T12:00:01.000Z",
+      author: { id: "333333333333333333", username: "ignored", discriminator: "0", avatar: null },
+      attachments: [],
+    });
+
+    const bulk = h.runGatewayBeforeHooks("messageDeleteBulk", {
+      channel_id: "500000000000000003",
+      ids: ["1300000000000000090", "1300000000000000091"],
+    }) as { ids: string[] };
+    expect(bulk.ids).toEqual(["1300000000000000091"]);
+
+    h.unload();
   });
 });
