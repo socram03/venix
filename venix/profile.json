@@ -31,7 +31,8 @@
     "no-ads",
     "reverse-image-search",
     "show-timeout-duration",
-    "taptap"
+    "taptap",
+    "voice-indicator"
   ],
   "pluginsJson": {
     "settings": {

@@ -20,7 +20,7 @@ Both launchers auto-update the loader and themselves from `https://socram03.gith
 
 ### 2. Sync plugins & settings
 
-Install the full plugin set (`venix/profile.json`: 15 Venix JS plugins + 11 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
+Install the full plugin set (`venix/profile.json`: 15 Venix JS plugins + 12 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
 
 ```sh
 cd venix
