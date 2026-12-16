@@ -43,6 +43,7 @@ use crate::permissions::Permissions;
 pub mod account;
 pub mod arguments;
 mod atomic_file;
+pub mod capabilities;
 pub mod codecs;
 pub mod console;
 pub mod debug;
@@ -60,6 +61,7 @@ pub mod markup;
 pub mod native;
 pub mod permissions;
 mod platform;
+pub mod plugin_list;
 mod plugin_platform;
 mod plugin_registry;
 pub mod presence;
@@ -84,6 +86,7 @@ pub use platform::{
    DialogSpec,
    DiscordBuild,
    Face,
+   FloatingPanelLook,
    Gesture,
    Glyph,
    Here,
@@ -101,8 +104,10 @@ pub use platform::{
    PageNode,
    PageSpec,
    PanelButtonSpec,
+   PanelHeight,
    PanelSpec,
    PickedGif,
+   PanelWidth,
    Picker,
    Piece,
    Platform,
@@ -117,12 +122,14 @@ pub use platform::{
    ThemeInfo,
    Tweak,
    UiRefusal,
+   VoiceAction,
    WasmAction,
    WasmCommand,
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
    WasmTab,
+   steps_fit,
 };
 
 pub use plugin_platform::PluginPlatform;
@@ -521,6 +528,17 @@ fn after_js_hooks(
                other => other,
             }
          },
+         // The wasm hooks matched the path Phoenix asked for, and see the one
+         // the request now goes to.
+         discord::RequestAction::Rewrite { path, body } => {
+            match wasm::imports::intercept_request(wasm, method, &path, &body) {
+               discord::RequestAction::Pass => discord::RequestAction::Rewrite { path, body },
+               discord::RequestAction::Replace(body) => {
+                  discord::RequestAction::Rewrite { path, body }
+               },
+               other => other,
+            }
+         },
       };
    }
    js
@@ -646,6 +664,13 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
 #[must_use]
 pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
    wasm::decorations::render(decoration, id)
+}
+
+/// Non-blocking variant of [`wasm_decorate`] for UI-thread fast paths:
+/// returns `None` when any active plugin store lock is currently held.
+#[must_use]
+pub fn wasm_try_decorate(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   wasm::decorations::try_render(decoration, id)
 }
 
 /// What wasm decorator `decorator` draws for `id`. Blocks on its plugin, so

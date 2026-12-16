@@ -8,7 +8,6 @@
 
 mod app;
 mod cache;
-mod calls;
 mod discord;
 mod live;
 mod probe;

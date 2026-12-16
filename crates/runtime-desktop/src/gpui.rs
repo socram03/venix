@@ -149,6 +149,15 @@ pub fn intern_str(s: &str) -> &'static str {
    intern(s)
 }
 
+/// Whether `len` bytes at `ptr` are a string [`intern_str`] gave out.
+pub fn interned(ptr: *const u8, len: usize) -> bool {
+   INTERNED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|text| text.as_ptr() == ptr && text.len() == len)
+}
+
 fn intern(s: &str) -> &'static str {
    let mut set = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(&existing) = set.get(s) {
@@ -296,6 +305,13 @@ pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
+
+#[cfg(arm64_desktop)]
+impl RawAnyElement {
+   pub const fn zeroed() -> Self {
+      Self([0; layout::ANY_ELEMENT])
+   }
+}
 
 #[repr(C)]
 pub struct RcInner {
@@ -665,6 +681,8 @@ enum Action {
    EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
+   ExportPlugins,
+   ImportPlugins,
    UninstallPlugin(String),
    InstallCatalog(String),
    /// A plugin a repository lists: the repository's index URL and the name.
@@ -925,6 +943,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
+         Action::ExportPlugins => plugins::export_list(),
+         Action::ImportPlugins => {
+            std::thread::spawn(plugins::import_list);
+         },
          Action::UninstallPlugin(name) => {
             if let Err(err) = phoenix_runtime::uninstall(&name) {
                log::warn!("sunbird settings: uninstall {name}: {err}");
@@ -952,19 +974,62 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
 fn open_add_repository() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
-      on_submit: Arc::new(|text| {
-         match phoenix_runtime::repos::add(&text) {
-            Ok(url) => {
-               let label = phoenix_runtime::repos::label(&url);
-               phoenix_ui_desktop::toast(&format!("Added repository {label}"));
-            },
-            Err(err) => {
-               log::warn!("sunbird settings: add repository: {err}");
-               phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
-            },
-         }
-      }),
+      on_submit: Arc::new(confirm_repository),
    });
+}
+
+/// Asks before adding repository `text`, since its plugins run with the
+/// user's Discord session and nobody has checked them.
+fn confirm_repository(text: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let body = format!(
+      "Plugins from {text} run inside Discord as you: they can read your messages, send messages \
+       and change your account. Sunbird does not review them.\n\nAdd it only if you trust whoever \
+       runs it."
+   );
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    "Add this repository?".to_owned(),
+      sections: vec![
+         ModalSection::Text {
+            title: Some("Unreviewed plugins".to_owned()),
+            text:  body,
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Add Repository".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               let text = text.clone();
+               std::thread::spawn(move || {
+                  match phoenix_runtime::repos::add(&text) {
+                     Ok(url) => {
+                        let label = phoenix_runtime::repos::label(&url);
+                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+                     },
+                     Err(err) => {
+                        log::warn!("sunbird settings: add repository: {err}");
+                        phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+                     },
+                  }
+               });
+            }),
+         }]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
 }
 
 /// Installs plugin `name` as repository `repo` last listed it.
@@ -1593,6 +1658,25 @@ impl Builder {
       self.tinted_icon_button(svg, fallback, self.theme.muted, action)
    }
 
+   /// Discord's `mana` icon as a toolbar button running `action`, with
+   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
+   fn tool_button(&self, mana: &str, label: &str, action: Action) -> Option<RawAnyElement> {
+      let mut cell = chain(self.sym.div_flex, self.raw_div());
+      self.style_div(&mut cell, |s| {
+         s.lengths(&s.at.padding, gpui_px(6.0));
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      });
+      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
+      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
+         let mut icon = svg_icon(self, svgs, path, gpui_px(20.0), self.theme.muted);
+         self.push_any(&mut cell, &mut icon);
+      } else {
+         cell = self.push_div(cell, self.text_line(label, self.theme.muted, 13.0)?);
+      }
+      let id = format!("sunbird-tool-{mana}");
+      crate::composer::buttons::with_tooltip(self.clickable(cell, action), &id, label)
+   }
+
    /// [`Self::icon_button`] in `color`, like the theme's danger red for a
    /// destructive action.
    fn tinted_icon_button(
@@ -1953,6 +2037,17 @@ pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyE
 /// Mana's `TextBlock`: `title` in its heading weight over `subtitle`.
 pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
    Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
+}
+
+/// One line of styled text, as tall as its own line height. `weight` is a
+/// font weight like 600 for semibold, where the build's style has the field.
+pub fn text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
 }
 
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {

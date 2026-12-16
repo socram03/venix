@@ -1,10 +1,10 @@
 //! The codec list a voice connection advertises to Discord's voice server.
 //!
-//! `SelectProtocol` (op 1, in its `udp` and `webrtc` forms) and the codec update
-//! (op 14) turn their `codecs: Vec<Codec>` into a `serde_json::Value` through
-//! one function, `fn(out, &Vec<Codec>)`, the one their serializers call with
-//! the `codecs` key loaded. `Codec`'s derived `Serialize` passes each field's
-//! address, which gives its layout.
+//! `SelectProtocol` (op 1, in its `udp` and `webrtc` forms) and the codec
+//! update (op 14) turn their `codecs: Vec<Codec>` into a `serde_json::Value`
+//! through one function, `fn(out, &Vec<Codec>)`, the one caller of `Codec`'s
+//! serializer that steps through a `Vec` by its size. `Codec`'s derived
+//! `Serialize` passes each field's address, which gives its layout.
 
 use std::collections::HashSet;
 
@@ -94,38 +94,29 @@ pub fn codec_list(ix: &Index<'_>) -> Found<CodecList> {
    })
 }
 
-/// The function the `codecs` key's serializers call that reaches `codec`
-/// within [`MOST_HOPS`] calls, reads a `Vec` through its first argument, and
-/// steps through it by `size`.
+/// The caller of `codec`, within [`MOST_HOPS`] calls, that reads a `Vec`
+/// through its first argument and steps through it by `size`. From 2.0.101557
+/// the serializers calling it store the `codecs` key as immediates.
 fn list_serializer(ix: &Index<'_>, codec: usize, size: usize) -> Found<usize> {
-   let keyed = ix
-      .text(b"codecs")
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
-      .map(|func| func.start)
-      .collect::<HashSet<_>>();
-   let called_by_key = |func: usize| callers(ix, func).iter().any(|caller| keyed.contains(caller));
    let mut seen = HashSet::from([codec]);
    let mut level = vec![codec];
-   for _ in 0..=MOST_HOPS {
-      let found = level
-         .iter()
-         .copied()
-         .filter(|&func| called_by_key(func))
-         .collect::<Vec<_>>();
-      if !found.is_empty() {
-         let serialize = crate::one("codec list serializer", &found)?;
-         return reads_vec(ix, serialize, size).map(|()| serialize);
-      }
+   for _ in 0..MOST_HOPS {
       level = level
          .iter()
          .flat_map(|&func| callers(ix, func))
          .filter(|&caller| seen.insert(caller))
          .collect();
+      let found = level
+         .iter()
+         .copied()
+         .filter(|&func| reads_vec(ix, func, size))
+         .collect::<Vec<_>>();
+      if !found.is_empty() {
+         return crate::one("codec list serializer", &found);
+      }
    }
    Err(format!(
-      "none of the {} functions loading the codecs key reach Codec's serializer {codec:#x}",
-      keyed.len()
+      "no caller of Codec's serializer {codec:#x} steps through a Vec by {size:#x}"
    ))
 }
 
@@ -146,9 +137,11 @@ fn callers(ix: &Index<'_>, func: usize) -> Vec<usize> {
 
 /// Whether `func` loads a `Vec { cap, ptr, len }`'s pointer and length through
 /// its first argument and advances a pointer by `size`.
-fn reads_vec(ix: &Index<'_>, func: usize, size: usize) -> Found<()> {
-   let arg = ix.isa.slot_arg(0).ok_or("no argument registers")?;
-   let func = ix.func(func)?;
+fn reads_vec(ix: &Index<'_>, func: usize, size: usize) -> bool {
+   let (Some(arg), Ok(func), Ok(size)) = (ix.isa.slot_arg(0), ix.func(func), isize::try_from(size))
+   else {
+      return false;
+   };
    // arm64 builds load the `Vec` in outlined stubs.
    let steps = func.flat_steps();
    let head = &steps[..steps.len().min(HEAD_STEPS)];
@@ -165,25 +158,10 @@ fn reads_vec(ix: &Index<'_>, func: usize, size: usize) -> Found<()> {
          }
       })
    };
-   if !loads(8) || !loads(16) {
-      return Err(format!(
-         "codec list serializer {:#x} does not read a Vec",
-         func.start
-      ));
-   }
-   let size = isize::try_from(size).map_err(|err| err.to_string())?;
-   let strides = steps.iter().any(|step| {
-      matches!(step.op, Op::Offset { reg, base, offset } if reg == base && offset == size)
-         || step
-            .writeback
-            .is_some_and(|(_, by)| by == size)
-   });
-   if strides {
-      Ok(())
-   } else {
-      Err(format!(
-         "codec list serializer {:#x} does not step by {size:#x}",
-         func.start
-      ))
-   }
+   loads(8)
+      && loads(16)
+      && steps.iter().any(|step| {
+         matches!(step.op, Op::Offset { reg, base, offset } if reg == base && offset == size)
+            || step.writeback.is_some_and(|(_, by)| by == size)
+      })
 }

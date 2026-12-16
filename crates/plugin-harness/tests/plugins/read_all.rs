@@ -1,4 +1,7 @@
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::{
+   ButtonStyle,
+   MountSlot,
+};
 use plugin_harness::scenario;
 
 scenario!(reads_a_server_whose_ping_is_in_a_muted_channel, |app| {
@@ -64,4 +67,15 @@ scenario!(says_so_when_nothing_is_unread, |app| {
    app.button(MountSlot::ServerList).press();
 
    assert_eq!(app.toasts(), ["No unread servers"]);
+});
+
+scenario!(drops_the_background_when_told_to, |app| {
+   let style = || app.button(MountSlot::ServerList).style();
+   assert_eq!(style(), ButtonStyle::Secondary);
+
+   app.setting("textOnly").switch(true);
+   assert_eq!(style(), ButtonStyle::Ghost);
+
+   app.setting("textOnly").switch(false);
+   assert_eq!(style(), ButtonStyle::Secondary);
 });

@@ -20,8 +20,8 @@
 //! still parse as the rows the harness's Discord writes. It only reads, and
 //! exits 1 when one of them does not hold.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
-//! moment and fails on a place the client refused it or when Discord drew
-//! none of its decorations, which needs a channel with messages on screen.
+//! moment and checks the message decorations. Keep a channel with a text
+//! message and its header on screen.
 
 use std::{
    collections::BTreeMap,
@@ -33,6 +33,7 @@ use std::{
       PathBuf,
    },
    process::{
+      self,
       Command,
       ExitCode,
    },
@@ -45,6 +46,7 @@ use std::{
       },
    },
    thread,
+   time::Duration,
 };
 
 use misstep::{
@@ -60,6 +62,11 @@ use plugin_harness::{
    Report,
    Session,
 };
+
+/// When `live` gives up on a client. `nix/live-windows.nix` kills the guest at 900 seconds, and a
+/// client whose debug shell stalls makes every request wait 40, so the run ends itself first and
+/// the guest still prints the launcher's output.
+const LIVE_DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 660 } else { 420 });
 
 const USAGE: &str =
    "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> [plugin]\n       \
@@ -95,6 +102,11 @@ fn main() -> misstep::Result<ExitCode> {
          };
          // Printed first, since a step that never happens ends the run with no report.
          println!("seed  {seed}");
+         thread::spawn(|| {
+            thread::sleep(LIVE_DEADLINE);
+            println!("FAIL  the client was still not done after {} s", LIVE_DEADLINE.as_secs());
+            process::exit(1);
+         });
          Ok(tell(&setup.run()?))
       },
       [serve, address] if serve == "serve" => {

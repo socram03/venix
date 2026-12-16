@@ -11,8 +11,14 @@ use base64::{
    Engine,
    engine::general_purpose::STANDARD,
 };
-use phoenix_runtime::store::StoreError;
-use serde::Serialize;
+use phoenix_runtime::{
+   discord::DiscordError,
+   store::StoreError,
+};
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use crate::{
    cache::{
@@ -110,6 +116,82 @@ struct Counted {
    approximate_presence_count: u64,
 }
 
+/// The one switch in the account's settings the harness keeps.
+pub const SHOW_CURRENT_GAME: &str = "status.show_current_game";
+
+/// `{"settings"}` in base64, how Discord's API carries a settings protobuf
+/// both ways.
+#[derive(Serialize, Deserialize)]
+struct Encoded {
+   settings: String,
+}
+
+/// A protobuf varint off the front of `bytes`.
+fn varint(bytes: &mut &[u8]) -> Option<u64> {
+   let mut value = 0;
+   for shift in (0..64).step_by(7) {
+      let (&byte, rest) = bytes.split_first()?;
+      *bytes = rest;
+      value |= u64::from(byte & 0x7F) << shift;
+      if byte & 0x80 == 0 {
+         return Some(value);
+      }
+   }
+   None
+}
+
+enum Field<'proto> {
+   Varint(u64),
+   Bytes(&'proto [u8]),
+}
+
+/// Each varint and length-delimited field of `proto` with its number, or
+/// `None` when it does not decode.
+fn fields(mut proto: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+   let mut fields = Vec::new();
+   while !proto.is_empty() {
+      let key = varint(&mut proto)?;
+      let value = match key & 7 {
+         0 => Field::Varint(varint(&mut proto)?),
+         1 | 5 => {
+            let width = if key & 7 == 1 { 8 } else { 4 };
+            proto = proto.get(width..)?;
+            continue;
+         },
+         2 => {
+            let len = usize::try_from(varint(&mut proto)?).ok()?;
+            let (bytes, rest) = proto.split_at_checked(len)?;
+            proto = rest;
+            Field::Bytes(bytes)
+         },
+         _ => return None,
+      };
+      fields.push((key >> 3, value));
+   }
+   Some(fields)
+}
+
+/// The last message field `number` of `proto`, the one a reader keeps.
+fn message(proto: &[u8], number: u64) -> Option<&[u8]> {
+   fields(proto)?.into_iter().rev().find_map(|(at, value)| {
+      match value {
+         Field::Bytes(bytes) if at == number => Some(bytes),
+         _ => None,
+      }
+   })
+}
+
+/// `status.show_current_game` in a `PreloadedUserSettings`, or `None` when
+/// it leaves it out, as a partial write of other settings does.
+fn shown_in(proto: &[u8]) -> Option<bool> {
+   let wrapped = message(message(proto, 11)?, 3)?;
+   Some(
+      fields(wrapped)?
+         .into_iter()
+         .any(|(at, value)| at == 1 && matches!(value, Field::Varint(on) if on != 0)),
+   )
+}
+
 /// A protobuf field of wire type 2, `bytes` under `number`.
 fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
    let mut out = vec![number << 3 | 2];
@@ -152,6 +234,46 @@ impl Discord {
 
    pub const fn hide_game(&mut self) {
       self.hidden = true;
+   }
+
+   pub const fn set_shows_game(&mut self, shown: bool) {
+      self.hidden = !shown;
+   }
+
+   /// Turns the account's switch `key` on or off, as the client's own
+   /// settings code does.
+   ///
+   /// # Errors
+   ///
+   /// When `key` is a switch the harness does not keep.
+   pub fn set_switch(&mut self, key: &str, on: bool) -> Result<(), DiscordError> {
+      if key != SHOW_CURRENT_GAME {
+         return Err(DiscordError::SettingRefused {
+            setting: key.to_owned(),
+         });
+      }
+      self.hidden = !on;
+      Ok(())
+   }
+
+   /// Takes `PATCH /users/@me/settings-proto/1`'s body, and gives what
+   /// Discord answers, the account's whole settings after it.
+   pub fn write_settings(&mut self, body: &[u8]) -> Option<Vec<u8>> {
+      let written = serde_json::from_slice::<Encoded>(body).ok()?;
+      let proto = STANDARD.decode(written.settings).ok()?;
+      if let Some(shown) = shown_in(&proto) {
+         self.hidden = !shown;
+      }
+      Some(self.settings_reply())
+   }
+
+   /// What `GET /users/@me/settings-proto/1` answers: the account's
+   /// `PreloadedUserSettings` in base64.
+   pub fn settings_reply(&self) -> Vec<u8> {
+      serde_json::to_vec(&Encoded {
+         settings: STANDARD.encode(self.preloaded()),
+      })
+      .unwrap_or_default()
    }
 
    pub fn set_language(&mut self, language: &str) {

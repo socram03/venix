@@ -56,6 +56,7 @@ use crate::{
 pub struct Button {
    pub id:    u64,
    pub label: String,
+   pub ghost: bool,
 }
 
 /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
@@ -271,10 +272,11 @@ fn decorate(sret: *mut RawAnyElement) {
    }
    drop(buttons);
    write_any(column, sret);
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
 }
 
 /// A button as wide as a server's icon, its label small and centered on the
-/// surface the server list's own controls use.
+/// surface the server list's own controls use, or on none for a ghost.
 fn pill(button: &Button) -> Option<RawDiv> {
    let palette = sunbird_palette();
    let mut pill = h_row(0.0, false)?;
@@ -285,19 +287,34 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
+      if button.ghost {
+         // On the pill, since a color of the label's own would hide the hover's.
+         s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      } else {
+         s.solid_background(color_to_hsla(palette.bg_surface, None));
+      }
    });
+   #[cfg(x86_desktop)]
+   if button.ghost {
+      gpui::hover_style(&mut pill, &format!("sunbird-server-list-ghost-{}", button.id), |s| {
+         s.hsla(s.at.text_color, color_to_hsla(palette.text, None));
+      });
+   }
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
-      &mut pill,
-      &format!("sunbird-server-list-button-{}", button.id),
-      color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
-   );
+   if !button.ghost {
+      gpui::hover_background(
+         &mut pill,
+         &format!("sunbird-server-list-button-{}", button.id),
+         color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+      );
+   }
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
       s.length(s.at.font_size, gpui_px(FONT_PX));
       s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
-      s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      if !button.ghost {
+         s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      }
       if let Some(field) = s.at.font_weight {
          // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
          s.float(field, SEMIBOLD);

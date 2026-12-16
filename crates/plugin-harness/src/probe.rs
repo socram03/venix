@@ -77,14 +77,48 @@ struct Patch {
 
 #[derive(Deserialize)]
 struct Health {
-   patches: Vec<Patch>,
+   patches:     Vec<Patch>,
+   /// Slots where Discord actually rendered a plugin button (absent on older
+   /// loaders and mobile clients).
+   #[serde(default)]
+   drawn_slots: Option<Vec<MountSlot>>,
+}
+
+/// Slots always visible on screen (even on the Friends / Home view).
+pub const ALWAYS_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::AccountActions, "account-actions"),
+   (MountSlot::ServerList, "server-list"),
+];
+
+/// Slots visible while a guild text channel is open (`GifPicker` only draws
+/// while its popout is open).
+pub const CHANNEL_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::ComposerActions, "composer-actions"),
+   (MountSlot::HeaderActions, "header-actions"),
+];
+
+/// Slots the client at `shell` reports as drawn, or `None` when the loader
+/// does not report `drawn_slots`.
+///
+/// # Errors
+///
+/// When `/health` cannot be read or parsed.
+pub fn drawn_slots(shell: &str, token: &str) -> Result<Option<Vec<MountSlot>>, Error> {
+   let health = ask(shell, token, "GET", "/health", &[])?;
+   let health = serde_json::from_str::<Health>(&health).map_err(|_| {
+      Error::Shape {
+         path: "/health".to_owned(),
+      }
+   })?;
+   Ok(health.drawn_slots)
 }
 
 #[derive(Deserialize)]
 pub struct Plugin {
-   name:                String,
-   pub enabled:  bool,
-   pub error:    Option<String>,
+   pub name:      String,
+   pub enabled:   bool,
+   pub supported: bool,
+   pub error:     Option<String>,
 }
 
 /// The most fields of a table the harness does not write that a report names.
@@ -275,8 +309,8 @@ fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<St
 }
 
 #[derive(Serialize)]
-struct Press {
-   slot: MountSlot,
+pub struct Press {
+   pub slot: MountSlot,
 }
 
 #[derive(Serialize)]
@@ -291,9 +325,9 @@ pub const DRAW: Duration = Duration::from_secs(6);
 /// Installs `wasm`, the built `plugins/canary`, on the client at `shell` and
 /// reads from the log which places it got and which Discord drew.
 ///
-/// A place the client refuses fails, unless the client's platform has no
-/// such place. So does a client that drew none of them, since then no render
-/// hook landed or no channel was open to draw in.
+/// Keep a text message and its header visible. Each message decoration must
+/// draw, even if Discord also drew decorations elsewhere. A refusal fails
+/// unless the client's platform has no such place.
 ///
 /// # Errors
 ///
@@ -311,38 +345,222 @@ pub fn check_canary(
    wasm: &[u8],
    read: impl FnOnce() -> Result<String, Error>,
 ) -> Result<Report, Error> {
+   let before = ask(shell, token, "GET", "/logs", &[])?;
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
-   ask(shell, token, "POST", "/plugins/canary/enable", &[])?;
-   let log = read();
+
+   let result = ask(shell, token, "POST", "/plugins/canary/enable", &[]).and_then(|_| read());
+   let drawn = drawn_slots(shell, token);
+
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
-   let log = log?;
-
+   let log = result?;
+   let drawn = drawn?;
    let mut report = Report::default();
-   let mut said = log
-      .lines()
-      .filter_map(|line| line.split_once("canary: ").map(|(_, said)| said))
-      .collect::<Vec<&str>>();
-   said.sort_unstable();
-   said.dedup();
 
-   for line in &said {
-      match line.split_once(' ') {
-         Some(("refused", place)) if place.ends_with("not-on-this-platform") => {
-            report.notes.push(format!("this platform has no {place}"));
-         },
-         Some(("refused", place)) => report.failures.push(format!("refused {place}")),
-         _ => report.notes.push((*line).to_owned()),
-      }
-   }
-   if !said.iter().any(|line| line.starts_with("got ")) {
+   let Some((start, run)) = log
+      .rsplit_once("[canary] canary: start ")
+      .and_then(|(_, rest)| rest.split_once('\n'))
+      .filter(|(start, _)| !before.contains(*start))
+   else {
       report
          .failures
-         .push("the canary logged nothing, so it did not start".to_owned());
-   } else if !said.iter().any(|line| line.starts_with("drew ")) {
-      report.failures.push(
-         "Discord drew none of the canary's decorations: open a channel with messages first"
-            .to_owned(),
-      );
+         .push("no fresh canary start in the log".to_owned());
+      return Ok(report);
+   };
+
+   let mut missing = vec![
+      "message-content",
+      "message-content-markup",
+      "message-header",
+   ];
+
+   match start.split_once(' ') {
+      Some(("desktop", _)) => missing.push("message-text"),
+      Some(("mobile", _)) => {},
+      _ => {
+         report.failures.push("unknown canary client".to_owned());
+         return Ok(report);
+      },
+   }
+
+   let said = run
+      .lines()
+      .filter_map(|line| line.split_once("[canary] canary: ").map(|(_, text)| text))
+      .collect::<Vec<_>>();
+
+   for &line in &said {
+      if let Some(place) = line.strip_prefix("drew ") {
+         missing.retain(|name| *name != place);
+      } else if line.starts_with("refused ") && !line.ends_with(": not-on-this-platform") {
+         report.failures.push(line.to_owned());
+         continue;
+      }
+
+      report.notes.push(line.to_owned());
+   }
+
+   if !missing.is_empty() {
+      report.failures.push(format!(
+         "missing draws for {}, keep a text message and its header visible",
+         missing.join(", ")
+      ));
+   }
+
+   if let Some(drawn) = drawn {
+      let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
+      for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
+         if drawn.contains(&slot) {
+            report.notes.push(format!("drew {name}"));
+         } else if said.iter().any(|line| *line == format!("got {name}"))
+            && (ALWAYS_SLOTS.contains(&(slot, name)) || in_channel)
+         {
+            report.failures.push(format!(
+               "slot {name} was accepted by mount() but Discord never drew it"
+            ));
+         }
+      }
+   }
+
+   Ok(report)
+}
+
+#[derive(Serialize)]
+struct Record {
+   record: bool,
+   reset:  bool,
+}
+
+#[derive(Deserialize)]
+struct Recorded {
+   supported: bool,
+   elements:  Vec<Seen>,
+}
+
+#[derive(Deserialize)]
+struct Seen {
+   path: Vec<String>,
+}
+
+/// Has the client record the ID path of each container it lays out, or stop.
+pub fn record_elements(shell: &str, token: &str, record: bool) -> Result<(), Error> {
+   const PATH: &str = "/themes/elements";
+   let body = serde_json::to_vec(&Record {
+      record,
+      reset: record,
+   })
+   .map_err(|_| {
+      Error::Shape {
+         path: PATH.to_owned(),
+      }
+   })?;
+   ask(shell, token, "POST", PATH, &body).map(drop)
+}
+
+/// A slot whose buttons Sunbird names.
+struct Place {
+   slot:   &'static str,
+   /// The hook that draws them.
+   hook:   &'static str,
+   /// Of their element IDs.
+   prefix: &'static str,
+   /// The ID of Discord's element they are drawn inside.
+   anchor: &'static str,
+}
+
+const PLACES: [Place; 3] = [
+   Place {
+      slot:   "composer-actions",
+      hook:   "composer_buttons",
+      prefix: "sunbird-composer-",
+      anchor: "emoji-tooltip",
+   },
+   Place {
+      slot:   "account-actions",
+      hook:   "user_panel",
+      prefix: "sunbird-account-",
+      anchor: "account-row",
+   },
+   Place {
+      slot:   "header-actions",
+      hook:   "toolbar",
+      prefix: "sunbird-header-",
+      anchor: "channel-header",
+   },
+];
+
+/// Fails where a slot the canary got, by its `log`, laid out none of its
+/// buttons, or one outside the element that slot's buttons go in. Reads what
+/// [`record_elements`] recorded.
+pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
+   const PATH: &str = "/themes/elements";
+   let got = PLACES
+      .into_iter()
+      .filter(|place| log.contains(&format!("canary: got {}", place.slot)))
+      .collect::<Vec<_>>();
+   let mut report = Report::default();
+   let start = Instant::now();
+
+   let recorded = loop {
+      let answer = ask(shell, token, "GET", PATH, &[])?;
+      let recorded = serde_json::from_str::<Recorded>(&answer).map_err(|_| {
+         Error::Shape {
+            path: PATH.to_owned(),
+         }
+      })?;
+      let all = got.iter().all(|place| {
+         recorded.elements.iter().any(|seen| {
+            seen
+               .path
+               .last()
+               .is_some_and(|id| id.starts_with(place.prefix))
+         })
+      });
+      if !recorded.supported || all || start.elapsed() >= DRAW {
+         break recorded;
+      }
+      thread::sleep(Duration::from_millis(250));
+   };
+   if !recorded.supported {
+      report
+         .notes
+         .push("this client records no element paths, so button places are unchecked".to_owned());
+      return Ok(report);
+   }
+
+   for Place {
+      slot,
+      hook,
+      prefix,
+      anchor,
+   } in got
+   {
+      let paths = recorded
+         .elements
+         .iter()
+         .filter(|seen| seen.path.last().is_some_and(|id| id.starts_with(prefix)))
+         .map(|seen| &seen.path)
+         .collect::<Vec<_>>();
+      match paths
+         .iter()
+         .find(|path| !path.iter().any(|id| id == anchor))
+      {
+         _ if paths.is_empty() => {
+            report.failures.push(format!(
+               "{hook}: Discord laid out none of the {slot} buttons, which go in {anchor}"
+            ));
+         },
+         Some(path) => {
+            report.failures.push(format!(
+               "{hook}: a {slot} button was laid out outside {anchor}, at {}",
+               path.join(" > ")
+            ));
+         },
+         None => {
+            report.notes.push(format!(
+               "{slot}: {} buttons laid out inside {anchor}",
+               paths.len()
+            ));
+         },
+      }
    }
    Ok(report)
 }

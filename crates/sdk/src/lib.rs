@@ -2,10 +2,11 @@
 //! the derives expand to paths through this crate, so a plugin's
 //! `wit-bindgen` and allocator always match the SDK's.
 //!
-//! The interface passes gateway events, tweaks, API endpoints, mount slots and
-//! decoration places by name, so a new one never changes it and plugins built
-//! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows, and [`SendOp`] the opcodes.
+//! The interface passes gateway events, tweaks, API endpoints, mount slots,
+//! decoration places and account switches by name, so a new one never changes
+//! it and plugins built before it keep loading. [`Event`], [`Tweak`], [`Api`],
+//! [`Slot`], [`Decoration`] and [`AccountSwitch`] type the names this SDK
+//! knows, and [`SendOp`] the opcodes.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -264,6 +265,64 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+   }
+}
+
+names! {
+   /// Switches in the account's settings by their dotted keys, for
+   /// `discord-write.set-account-switch`.
+   ///
+   /// These are the 48 that Discord 2.0.101321 writes as switches. Any other switch key the
+   /// running build has works too.
+   AccountSwitch {
+      AlwaysDeliver = "ads.always_deliver",
+      DarkSidebar = "appearance.dark_sidebar",
+      DeveloperMode = "appearance.developer_mode",
+      AllowVoiceRecording = "clips.allow_voice_recording",
+      RtcPanelShowVoiceStates = "debug.rtc_panel_show_voice_states",
+      ViewedTutorial = "inbox.viewed_tutorial",
+      CustomStatusPushNotifications = "notifications.custom_status_push_notifications",
+      EnableBurstReactionNotifications = "notifications.enable_burst_reaction_notifications",
+      EnableFriendAnniversaryNotifications = "notifications.enable_friend_anniversary_notifications",
+      EnableFriendGamingActivityNotifications = "notifications.enable_friend_gaming_activity_notifications",
+      EnableFriendOnlineNotifications = "notifications.enable_friend_online_notifications",
+      EnableProfileUpdatesNotifications = "notifications.enable_profile_updates_notifications",
+      EnableScreenDowntimeScheduleNotifications = "notifications.enable_screen_downtime_schedule_notifications",
+      EnableSummaryReminderNotifications = "notifications.enable_summary_reminder_notifications",
+      EnableUpcomingServerEventNotifications = "notifications.enable_upcoming_server_event_notifications",
+      EnableVoiceActivityNotifications = "notifications.enable_voice_activity_notifications",
+      NotifyFriendsOnComeOnline = "notifications.notify_friends_on_come_online",
+      NotifyFriendsOnCustomStatusUpdate = "notifications.notify_friends_on_custom_status_update",
+      NotifyFriendsOnGoLive = "notifications.notify_friends_on_go_live",
+      NotifyFriendsOnProfileUpdate = "notifications.notify_friends_on_profile_update",
+      NotifyServerMembersOnGoLive = "notifications.notify_server_members_on_go_live",
+      AllowActivityPartyPrivacyFriends = "privacy.allow_activity_party_privacy_friends",
+      AllowActivityPartyPrivacyVoiceChannel = "privacy.allow_activity_party_privacy_voice_channel",
+      DetectPlatformAccounts = "privacy.detect_platform_accounts",
+      FamilyCenterEnabledV2 = "privacy.family_center_enabled_v2",
+      ShowCurrentGame = "status.show_current_game",
+      AnimateEmoji = "text_and_images.animate_emoji",
+      ConvertEmoticons = "text_and_images.convert_emoticons",
+      DisplayCompactAvatars = "text_and_images.display_compact_avatars",
+      EnableTtsCommand = "text_and_images.enable_tts_command",
+      GifAutoPlay = "text_and_images.gif_auto_play",
+      IncludeGameMentionsInAutocomplete = "text_and_images.include_game_mentions_in_autocomplete",
+      IncludeStickersInAutocomplete = "text_and_images.include_stickers_in_autocomplete",
+      InlineAttachmentMedia = "text_and_images.inline_attachment_media",
+      InlineEmbedMedia = "text_and_images.inline_embed_media",
+      IsCrossDmSearchEnabled = "text_and_images.is_cross_dm_search_enabled",
+      MessageDisplayCompact = "text_and_images.message_display_compact",
+      RenderEmbeds = "text_and_images.render_embeds",
+      RenderReactions = "text_and_images.render_reactions",
+      ShowCommandSuggestions = "text_and_images.show_command_suggestions",
+      UseLegacyChatInput = "text_and_images.use_legacy_chat_input",
+      UseRichChatInput = "text_and_images.use_rich_chat_input",
+      UseThreadSidebar = "text_and_images.use_thread_sidebar",
+      ViewImageDescriptions = "text_and_images.view_image_descriptions",
+      AlwaysPreviewVideo = "voice_and_video.always_preview_video",
+      DisableStreamPreviews = "voice_and_video.disable_stream_previews",
+      NativePhoneIntegrationEnabled = "voice_and_video.native_phone_integration_enabled",
+      StreamNotificationsEnabled = "voice_and_video.stream_notifications_enabled",
    }
 }
 

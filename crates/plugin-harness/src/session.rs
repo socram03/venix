@@ -57,8 +57,6 @@ pub enum Error {
    },
    #[error("{path}: {message}")]
    StandIn { path: PathBuf, message: String },
-   #[error("{0}")]
-   Calls(String),
    #[error("the runtime did not start: {0}")]
    Start(String),
    #[error("the plugin was still running after {SETTLE:?}")]
@@ -150,7 +148,7 @@ impl Session {
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
-      RECORDER.run_as(host).map_err(Error::Calls)?;
+      RECORDER.run_as(host);
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;

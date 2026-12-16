@@ -21,15 +21,20 @@ use std::{
 
 use phoenix_runtime::{
    Chosen,
+   MountSlot,
    store,
 };
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use crate::{
    probe::{
       self,
       Error,
       Plugin,
+      Press,
       Report,
       Set,
       ask,
@@ -38,6 +43,7 @@ use crate::{
    server::{
       Told,
       Where,
+      Written,
    },
 };
 
@@ -64,6 +70,14 @@ const LONGEST: &str = match str::from_utf8(&[b'x'; 4000]) {
    Ok(longest) => longest,
    Err(_) => "",
 };
+
+/// The unit action that toggles Discord's keyboard shortcuts dialog.
+const SHORTCUTS: &str = "nav::ToggleShortcuts";
+/// The keyboard shortcuts dialog's container.
+const DIALOG: &str = "keyboard-shortcuts";
+/// Far fewer unit actions than 2.0.101321 registers, and more than a registry
+/// read wrong gives.
+const FEWEST: usize = 100;
 
 /// The pieces a random message is put together from.
 const PIECES: [&str; 20] = [
@@ -177,6 +191,7 @@ fn wait<T>(
    limit: Duration,
    mut step: impl FnMut() -> Option<T>,
 ) -> Result<T, Error> {
+   println!("wait  {what}");
    let start = Instant::now();
    let mut poll = Duration::from_millis(25);
 
@@ -304,6 +319,142 @@ impl Live<'_> {
          })
    }
 
+   /// game-activity-toggle turns `status.show_current_game` off and back on
+   /// through Discord's own settings code, which sends each write to the fake.
+   fn game_activity_toggle(&self, token: &str, report: &mut Report) -> Result<(), Error> {
+      const BUTTONS: &str = "/plugins/game-activity-toggle/buttons";
+      const SETTINGS: &str = "/harness/settings";
+      let written = || {
+         let told = ask(self.fake, "", "GET", SETTINGS, &[])?;
+         serde_json::from_str::<Written>(&told).map_err(|_| {
+            Error::Shape {
+               path: SETTINGS.to_owned(),
+            }
+         })
+      };
+      let press = serde_json::to_vec(&Press {
+         slot: MountSlot::AccountActions,
+      })
+      .map_err(|_| {
+         Error::Shape {
+            path: BUTTONS.to_owned(),
+         }
+      })?;
+
+      // Each press waits for its write, since Discord may send two quick ones
+      // as one.
+      for _ in 0..2 {
+         let before = written()?;
+         ask(self.shell, token, "POST", BUTTONS, &press)?;
+         let flipped = wait("Discord writing the account's settings", TAKEN, || {
+            written()
+               .ok()
+               .filter(|now| now.writes > before.writes && now.shows_game != before.shows_game)
+         });
+         if flipped.is_err() {
+            report.failures.push(format!(
+               "game-activity-toggle's press sent Discord no settings write showing the game {}",
+               if before.shows_game { "hidden" } else { "shown" }
+            ));
+            break;
+         }
+      }
+      Ok(())
+   }
+
+   /// Discord's action registry lists its unit actions, and
+   /// [`SHORTCUTS`] dispatched through its own `Window::dispatch_action`
+   /// opens the keyboard shortcuts dialog, as its keybind does, and closes it
+   /// again. The debug shell's element recording tells whether the containers
+   /// Discord laid out since the last reset hold [`DIALOG`], or nothing when
+   /// it laid none out.
+   fn gpui_action(&self, token: &str, report: &mut Report) -> Result<(), Error> {
+      const ACTIONS: &str = "/gpui/actions";
+      const ELEMENTS: &str = "/themes/elements";
+
+      #[derive(Serialize)]
+      struct Dispatch {
+         name: &'static str,
+      }
+      #[derive(Serialize)]
+      struct Record {
+         record: bool,
+         reset:  bool,
+      }
+      #[derive(Deserialize)]
+      struct Recorded {
+         elements: Vec<Seen>,
+      }
+      #[derive(Deserialize)]
+      struct Seen {
+         path: Vec<String>,
+      }
+
+      let shape = |path: &str| {
+         Error::Shape {
+            path: path.to_owned(),
+         }
+      };
+      let units = ask(self.shell, token, "GET", ACTIONS, &[])?;
+      let units = serde_json::from_str::<Vec<String>>(&units).map_err(|_| shape(ACTIONS))?;
+      report.notes.push(format!(
+         "{} GPUI unit actions in Discord's registry",
+         units.len()
+      ));
+      if units.len() < FEWEST || !units.iter().any(|name| name == SHORTCUTS) {
+         report.failures.push(format!(
+            "Discord's action registry read as {} unit actions without {SHORTCUTS}",
+            units.len()
+         ));
+         return Ok(());
+      }
+
+      let dispatch =
+         serde_json::to_vec(&Dispatch { name: SHORTCUTS }).map_err(|_| shape(ACTIONS))?;
+      let record = |on: bool| {
+         let body = serde_json::to_vec(&Record {
+            record: on,
+            reset:  true,
+         })
+         .map_err(|_| shape(ELEMENTS))?;
+         ask(self.shell, token, "POST", ELEMENTS, &body).map(drop)
+      };
+      let drawn = || -> Result<Option<bool>, Error> {
+         let recorded = ask(self.shell, token, "GET", ELEMENTS, &[])?;
+         let recorded = serde_json::from_str::<Recorded>(&recorded).map_err(|_| shape(ELEMENTS))?;
+         Ok((!recorded.elements.is_empty()).then(|| {
+            recorded
+               .elements
+               .iter()
+               .any(|seen| seen.path.iter().any(|id| id == DIALOG))
+         }))
+      };
+
+      record(true)?;
+      ask(self.shell, token, "POST", ACTIONS, &dispatch)?;
+      let opened = wait("Discord drawing its keyboard shortcuts", DRAWN, || {
+         drawn().ok().flatten().filter(|&shown| shown)
+      });
+      if opened.is_err() {
+         report.failures.push(format!(
+            "dispatching {SHORTCUTS} drew no keyboard shortcuts dialog"
+         ));
+      } else {
+         ask(self.shell, token, "POST", ACTIONS, &dispatch)?;
+         let closed = wait("Discord closing its keyboard shortcuts", DRAWN, || {
+            let shown = drawn().ok().flatten();
+            let _ = record(true);
+            shown.filter(|&shown| !shown)
+         });
+         if closed.is_err() {
+            report.failures.push(format!(
+               "dispatching {SHORTCUTS} again left the keyboard shortcuts dialog open"
+            ));
+         }
+      }
+      record(false)
+   }
+
    /// block-keywords drops the event, so Discord never stores the message.
    fn block_keywords(&self, token: &str, report: &mut Report) -> Result<(), Error> {
       const SETTING: &str = "/plugins/block-keywords/setting";
@@ -329,6 +480,73 @@ impl Live<'_> {
             .push("block-keywords let a message with a blocked word into Discord".to_owned());
       }
       Ok(())
+   }
+
+   /// Turns on every plugin that is off and supported here, and fails where
+   /// one then stays off.
+   fn plugins(&self, token: &str) -> Result<Report, Error> {
+      let shell = self.shell;
+      let mut report = Report::default();
+      let list = || {
+         ask(shell, token, "GET", "/plugins", &[]).and_then(|plugins| {
+            serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| {
+               Error::Shape {
+                  path: "/plugins".to_owned(),
+               }
+            })
+         })
+      };
+
+      let off = list()?
+         .into_iter()
+         .filter(|plugin| plugin.supported && !plugin.enabled)
+         .collect::<Vec<_>>();
+      for plugin in &off {
+         let path = format!("/plugins/{}/enable", plugin.name);
+         if let Err(error) = ask(shell, token, "POST", &path, &[]) {
+            report
+               .failures
+               .push(format!("plugin {} did not turn on: {error}", plugin.name));
+         }
+      }
+      if !off.is_empty() {
+         thread::sleep(probe::SETTLE);
+      }
+
+      let listed = list()?;
+      let built = fs::read_dir(self.data.join("sunbird").join("plugins"))
+         .into_iter()
+         .flatten()
+         .filter_map(Result::ok)
+         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wasm"))
+         .count();
+      let started = listed
+         .iter()
+         .filter(|plugin| plugin.enabled && plugin.error.is_none())
+         .count();
+      let unsupported = listed.iter().filter(|plugin| !plugin.supported).count();
+      report.notes.push(format!(
+         "{started} of {} supported plugins started ({} turned on here), {unsupported} not \
+          supported on this client",
+         listed.len() - unsupported,
+         off.len()
+      ));
+      for plugin in listed
+         .iter()
+         .filter(|plugin| plugin.supported && !plugin.enabled)
+      {
+         report.failures.push(format!(
+            "plugin {} stayed off after it was turned on",
+            plugin.name
+         ));
+      }
+      if listed.len() < built {
+         report.failures.push(format!(
+            "the client lists {} plugins of the {built} in its folder",
+            listed.len()
+         ));
+      }
+      Ok(report)
    }
 
    /// Runs every step, and reports what did not hold.
@@ -359,28 +577,7 @@ impl Live<'_> {
       // Plugins start once the account is in.
       thread::sleep(probe::SETTLE);
 
-      let mut report = Report::default();
-      let listed = ask(shell, token, "GET", "/plugins", &[])?;
-      let listed = serde_json::from_str::<Vec<Plugin>>(&listed).map_err(|_| shape("/plugins"))?;
-      let built = fs::read_dir(home.join("plugins"))
-         .into_iter()
-         .flatten()
-         .filter_map(Result::ok)
-         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wasm"))
-         .count();
-      let started = listed
-         .iter()
-         .filter(|plugin| plugin.enabled && plugin.error.is_none())
-         .count();
-      report
-         .notes
-         .push(format!("{started} of {} plugins started", listed.len()));
-      if listed.len() < built {
-         report.failures.push(format!(
-            "the client lists {} plugins of the {built} in its folder",
-            listed.len()
-         ));
-      }
+      let mut report = self.plugins(token)?;
       report.take(probe::probe(shell, token)?);
 
       let spot = ask(self.fake, "", "GET", "/harness/channel", &[])?;
@@ -401,6 +598,8 @@ impl Live<'_> {
       // some builds only when that client does.
       thread::spawn(move || second.wait());
 
+      probe::record_elements(shell, token, true)?;
+      let mut drawn = Report::default();
       report.take(probe::check_canary(shell, token, self.canary, || {
          let start = Instant::now();
 
@@ -409,15 +608,29 @@ impl Live<'_> {
             let remaining = (DRAWN + probe::DRAW).saturating_sub(start.elapsed());
             let initialized = log.contains("canary: got cache");
             let drew_message = log.contains("canary: drew message-");
-
             if remaining.is_zero() || (initialized && drew_message) {
-               return Ok(log);
+               let drew_slots = probe::drawn_slots(shell, token)?.is_none_or(|drawn| {
+                  probe::ALWAYS_SLOTS
+                     .iter()
+                     .chain(&probe::CHANNEL_SLOTS)
+                     .all(|(slot, name)| {
+                        !log.contains(&format!("canary: got {name}")) || drawn.contains(slot)
+                     })
+               });
+               if remaining.is_zero() || drew_slots {
+                  drawn = probe::placed(shell, token, &log)?;
+                  return Ok(log);
+               }
             }
 
             thread::sleep(remaining.min(Duration::from_millis(250)));
          }
       })?);
+      probe::record_elements(shell, token, false)?;
+      report.take(drawn);
 
+      self.game_activity_toggle(token, &mut report)?;
+      self.gpui_action(token, &mut report)?;
       report.take(probe::buttons(shell, token)?);
 
       let pushes = SAID

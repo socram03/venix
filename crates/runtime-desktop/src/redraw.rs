@@ -268,6 +268,13 @@ pub fn register(target: Target, entity: EntityId) {
    }
 }
 
+pub fn has_target(target: Target) -> bool {
+   queue()
+      .registrations
+      .iter()
+      .any(|&(registered, _)| registered == target)
+}
+
 pub fn invalidate(targets: &[Target]) -> bool {
    invalidate_with(|queue| queue.enqueue(targets))
 }

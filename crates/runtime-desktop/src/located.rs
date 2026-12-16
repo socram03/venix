@@ -276,6 +276,9 @@ pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
 pub static APP_BORROW: Locator<gpui::AppBorrow> =
    Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
 #[cfg(any(x86_desktop, target_os = "macos"))]
+pub static GPUI_ACTIONS: Locator<locate::gpui_action::Actions> =
+   Locator::new("gpui_action::actions", |ix| locate::gpui_action::actions(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
 pub static KEYSTROKE_DISPATCH: Locator<gpui::KeystrokeDispatch> =
    Locator::new("gpui::keystroke_dispatch", |ix| gpui::keystroke_dispatch(ix));
 #[cfg(all(target_os = "linux", x86_desktop))]
@@ -337,6 +340,14 @@ pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
       phoenix_sigs::locate::frames::window_frames(ix)
    });
 pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
+pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
+   Locator::new("voice_controls::voice_controls", |ix| {
+      locate::voice_controls::voice_controls(ix)
+   });
+pub static USER_SETTINGS_SET: Locator<usize> =
+   Locator::new("settings::user_settings_set", |ix| {
+      phoenix_sigs::locate::settings::user_settings_set(ix)
+   });
 pub static BUILTIN_TABLE: Locator<BuiltinTable> =
    Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
 pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
@@ -463,6 +474,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &APP_BORROW,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &KEYSTROKE_DISPATCH,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &GPUI_ACTIONS,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
@@ -477,6 +490,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &BUILD_EXPIRY,
       &MANA_THEME,
       &MARK_READ,
+      &VOICE_CONTROLS,
       &BUILTIN_TABLE,
       &BUILTIN_CODE,
       &SUBMIT,

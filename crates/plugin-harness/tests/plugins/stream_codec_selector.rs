@@ -44,3 +44,44 @@ scenario!(selects_encoders_and_restores_settings, |app| {
    app.setting("audioCodec").pick("auto");
    assert!(select(&OFFER).is_none());
 });
+
+fn picks(offer: &[Codec<'_>]) -> Vec<(usize, u32, Option<bool>)> {
+   select(offer)
+      .unwrap()
+      .into_iter()
+      .map(|pick| (pick.index, pick.priority, pick.encode))
+      .collect()
+}
+
+scenario!(
+   sends_the_fallback_when_discord_lacks_the_preferred_codec,
+   |app| {
+      app.setting("videoCodec").pick("H265");
+      app.setting("fallbackVideoCodec").pick("H264");
+
+      assert_eq!(picks(&OFFER), [
+         (0, 1000, None),
+         (1, 2, Some(false)),
+         (2, 3, Some(false)),
+         (3, 4, None),
+      ]);
+   }
+);
+
+scenario!(
+   sends_g722_and_stops_encoding_opus_without_touching_video,
+   |app| {
+      app.setting("audioCodec").pick("G722");
+      let offer = [
+         codec("opus", "audio", 1),
+         codec("VP9", "video", 2),
+         codec("G722", "audio", 3),
+      ];
+
+      assert_eq!(picks(&offer), [
+         (0, 1, Some(false)),
+         (1, 2, None),
+         (2, 1000, None),
+      ]);
+   }
+);
