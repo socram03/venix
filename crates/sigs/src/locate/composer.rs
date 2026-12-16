@@ -292,7 +292,7 @@ fn resolve_vtable_callee(ix: &Index<'_>, callee: usize) -> Option<usize> {
                let target = usize::try_from(insn.near_branch64()).ok()?;
                return ix.function(target).is_some_and(|f| f.start == target).then_some(target);
             },
-            FlowControl::Next => {},
+            FlowControl::Next | FlowControl::ConditionalBranch => {},
             _ => break,
          }
       }
