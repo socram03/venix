@@ -36,9 +36,18 @@ const JOIN_VOICE_THEN_OP: &[u8] =
    b"discord_desktop_voice::voice::op_runner::account_op_async<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::joins::join_voice_channel";
 /// The location string passed by user-initiated voice channel joins.
 const JOIN_VOICE_LABEL: &[u8] = b"join voice";
+/// The channel-type label loaded by the sidebar voice-channel selection
+/// handler (`join_ops.rs`) before it enters `join_voice_channel_with`.
+const VOICE_CHANNEL_LABEL: &[u8] = b"VoiceChannel";
 /// Calls between the 2.0 op and the function loading the label: three on
 /// Windows and Linux, four on macOS arm64.
 const MAX_RUN_HOPS: usize = 4;
+/// Calls between the 2.0 `"join voice"` function and the sidebar voice-channel
+/// selection handler that loads `"VoiceChannel"`.
+const MAX_SIDEBAR_HOPS: usize = 7;
+/// Where a Rust `dyn FnOnce` vtable stores its call entries, after drop, size,
+/// align, and sometimes `call_mut`.
+const CALL_SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
 /// Maximum argument count forwarded by `runtime-desktop`'s join detour.
 const MAX_JOIN_ARGS: usize = 6;
 
@@ -49,6 +58,12 @@ pub struct VoiceJoin {
    pub joins:       Vec<usize>,
    /// Argument index of the channel id: 1 from 2.0, 4 before.
    pub channel_arg: usize,
+   /// Sidebar voice-channel selection entry (`join_ops.rs`) on 2.0+ builds.
+   /// When present, only joins triggered while inside this function ask
+   /// plugins, leaving Active Now, context menus, and DM "Join Call"
+   /// single-click.
+   #[serde(default)]
+   pub sidebar:     Option<usize>,
 }
 
 /// Locates the join functions a sidebar voice channel click reaches.
@@ -64,9 +79,11 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
 
    let joins = run_joins(ix, &labelled)?;
    if !joins.is_empty() {
+      let sidebar = sidebar_select(ix, &joins)?;
       return Ok(VoiceJoin {
          joins,
          channel_arg: 1,
+         sidebar,
       });
    }
    let joins = async_joins(ix, &labelled)?;
@@ -74,9 +91,78 @@ pub fn voice_join(ix: &Index<'_>) -> Found<VoiceJoin> {
       return Ok(VoiceJoin {
          joins,
          channel_arg: 4,
+         sidebar: None,
       });
    }
    Err("no \"join voice\" function reaches a join_voice_channel op".to_owned())
+}
+
+/// Walks up from the 2.0 `"join voice"` functions to the unique sidebar voice
+/// selection handler (`join_ops.rs`) that loads `"VoiceChannel"`.
+fn sidebar_select(ix: &Index<'_>, joins: &[usize]) -> Found<Option<usize>> {
+   let voice_channel = ix
+      .literal(VOICE_CHANNEL_LABEL)
+      .iter()
+      .map(|func| func.start)
+      .collect::<HashSet<_>>();
+   if voice_channel.is_empty() {
+      return Ok(None);
+   }
+
+   let mut entries = BTreeSet::new();
+   let mut seen = HashSet::new();
+   let mut frontier = joins
+      .iter()
+      .filter_map(|&addr| ix.func(addr).ok())
+      .collect::<Vec<_>>();
+   for func in &frontier {
+      seen.insert(func.start);
+   }
+   for _ in 0..MAX_SIDEBAR_HOPS {
+      let mut next = Vec::new();
+      for func in &frontier {
+         let direct = func.callers();
+         // On Win64 the guard passes the join closure only through its `dyn
+         // FnOnce` vtable, leaving the closure/adapter with no direct callers.
+         let parents = if direct.iter().next().is_some() {
+            direct.iter().copied().collect::<Vec<_>>()
+         } else {
+            vtable_loaders(ix, func)
+         };
+         for caller in parents {
+            if !seen.insert(caller.start) {
+               continue;
+            }
+            if voice_channel.contains(&caller.start) {
+               check_arity(ix, &caller)?;
+               entries.insert(caller.start);
+            } else {
+               next.push(caller);
+            }
+         }
+      }
+      frontier = next;
+   }
+   match entries.len() {
+      0 => Ok(None),
+      1 => Ok(entries.into_iter().next()),
+      _ => Err(format!("multiple sidebar voice entries: {entries:x?}")),
+   }
+}
+
+/// Functions that load a `dyn FnOnce` vtable pointing to `func`.
+fn vtable_loaders<'ix>(ix: &'ix Index<'_>, func: &Func<'ix>) -> Vec<Func<'ix>> {
+   ix.image
+      .pointers_to(func.start)
+      .into_iter()
+      .flat_map(|slot| CALL_SLOTS.map(|at| slot.wrapping_sub(at)))
+      .flat_map(|vtable| {
+         ix.loaders(vtable..vtable + 1)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+      })
+      .collect()
 }
 
 /// From 2.0, the functions loading the label found by walking up from the op,

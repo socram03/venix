@@ -4,12 +4,15 @@
 //! connects. They return `()` and own nothing, so skipping one cancels the
 //! join, and they carry the channel id at `arg1` from 2.0 and at `arg4` before.
 
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      AtomicUsize,
-      Ordering,
+use std::{
+   cell::Cell,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         AtomicUsize,
+         Ordering,
+      },
    },
 };
 
@@ -27,8 +30,33 @@ type JoinFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize);
 
 static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+static SCOPED: AtomicBool = AtomicBool::new(false);
 static CHANNEL_ARG: AtomicUsize = AtomicUsize::new(1);
 static ORIG_JOINS: [OnceLock<JoinFn>; MAX_SLOTS] = [const { OnceLock::new() }; MAX_SLOTS];
+static ORIG_SIDEBAR: OnceLock<JoinFn> = OnceLock::new();
+
+thread_local! {
+   /// Nesting depth inside the sidebar voice-channel selection handler on the
+   /// current thread. When [`SCOPED`] is true, only joins reached from inside
+   /// that handler ask plugins, keeping Active Now, context menus, and DM
+   /// "Join Call" single-click.
+   static SIDEBAR_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct SidebarGuard;
+
+impl SidebarGuard {
+   fn enter() -> Self {
+      SIDEBAR_DEPTH.with(|depth| depth.set(depth.get() + 1));
+      Self
+   }
+}
+
+impl Drop for SidebarGuard {
+   fn drop(&mut self) {
+      SIDEBAR_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+   }
+}
 
 /// Hooks the join functions from [`crate::prepare`], before Discord's threads
 /// run.
@@ -68,8 +96,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       );
       return;
    }
+   if let Some(addr) = found.sidebar {
+      // SAFETY: runs before Discord's threads, and `sidebar_detour` forwards
+      // six argument words to a void-returning entry verified by `check_arity`.
+      if let Some(orig) = unsafe {
+         crate::hook::<JoinFn>(
+            image,
+            addr,
+            sidebar_detour as *const () as usize,
+            "voice join sidebar",
+         )
+      } {
+         let _ = ORIG_SIDEBAR.set(orig);
+         SCOPED.store(true, Ordering::Release);
+      } else {
+         log::warn!("voice join: could not hook sidebar voice entry, scoping disabled");
+      }
+   }
    READY.store(true, Ordering::Release);
-   log::info!("voice join: hooked {hooked} joins");
+   if SCOPED.load(Ordering::Acquire) {
+      log::info!("voice join: hooked {hooked} joins (sidebar-scoped)");
+   } else {
+      log::info!("voice join: hooked {hooked} joins");
+   }
 }
 
 pub fn ready() -> bool {
@@ -80,11 +129,27 @@ pub fn set_wasm_active(active: bool) {
    WASM_ACTIVE.store(active, Ordering::Release);
 }
 
+const fn should_ask(wasm_active: bool, scoped: bool, sidebar_depth: usize) -> bool {
+   wasm_active && (!scoped || sidebar_depth > 0)
+}
+
 fn allow(channel_id: u64) -> bool {
-   if !WASM_ACTIVE.load(Ordering::Acquire) {
+   if !should_ask(
+      WASM_ACTIVE.load(Ordering::Acquire),
+      SCOPED.load(Ordering::Acquire),
+      SIDEBAR_DEPTH.with(Cell::get),
+   ) {
       return true;
    }
    std::panic::catch_unwind(|| phoenix_runtime::wasm_voice_join(channel_id)).unwrap_or(true)
+}
+
+extern "C" fn sidebar_detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) {
+   let original = *ORIG_SIDEBAR.wait();
+   let _guard = SidebarGuard::enter();
+   // SAFETY: the trampoline runs the sidebar voice selection handler with
+   // Phoenix's arguments.
+   unsafe { original(a0, a1, a2, a3, a4, a5) }
 }
 
 fn run_join(slot: usize, args: [usize; ARGS]) {
@@ -115,4 +180,35 @@ detours! {
    join_1 => 1,
    join_2 => 2,
    join_3 => 3,
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn scoped_joins_only_ask_plugins_inside_sidebar_selection() {
+      assert!(!should_ask(false, false, 0));
+      assert!(!should_ask(false, true, 1));
+      assert!(should_ask(true, false, 0));
+      assert!(!should_ask(true, true, 0));
+      assert!(should_ask(true, true, 1));
+   }
+
+   #[test]
+   fn sidebar_guard_tracks_nesting_and_resets_on_unwind() {
+      assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 0);
+      {
+         let _outer = SidebarGuard::enter();
+         assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 1);
+         let panicked = std::panic::catch_unwind(|| {
+            let _inner = SidebarGuard::enter();
+            assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 2);
+            panic!("boom");
+         });
+         assert!(panicked.is_err());
+         assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 1);
+      }
+      assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 0);
+   }
 }
