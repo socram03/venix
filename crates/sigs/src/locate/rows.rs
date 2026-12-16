@@ -45,8 +45,9 @@ const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
 /// How far from formatting `member-{}-{}` a row loads the id, which 101557
-/// hashes into the element id first.
+/// hashes into the element id first (and 101652 Win64 expands up to 68 steps).
 const ID_REACH: usize = 32;
+const ID_REACH_WIDE: usize = 96;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -170,6 +171,10 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
 /// slot next to formatting `member-{}-{}`, itself or through a helper, and
 /// hands the same slot to one name builder as its first argument.
 fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
+   name_builder_with(ix, anchors, ID_REACH).or_else(|_| name_builder_with(ix, anchors, ID_REACH_WIDE))
+}
+
+fn name_builder_with(ix: &Index<'_>, anchors: &[usize], id_reach: usize) -> Found<MemberRow> {
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
    let formatters = loaders(ix, anchors);
    let starts = formatters.iter().map(|func| func.start).collect::<Vec<_>>();
@@ -182,7 +187,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
    rows.dedup_by_key(|func| func.start);
    let mut builders = rows
       .iter()
-      .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
+      .flat_map(|row| handed_id(ix, row, anchors, &starts, first, id_reach))
       .collect::<Vec<_>>();
    builders.sort_unstable();
    let mut counts = builders
@@ -260,6 +265,7 @@ fn handed_id(
    anchors: &[usize],
    formatters: &[usize],
    first: Reg,
+   id_reach: usize,
 ) -> Vec<usize> {
    let code = Code::new(ix, row.flat_steps());
    let uses = code
@@ -279,7 +285,7 @@ fn handed_id(
    };
    let formats = |at: usize| within(at, NEAR);
    let ids = (0..code.steps.len())
-      .filter(|&at| within(at, ID_REACH))
+      .filter(|&at| within(at, id_reach))
       .filter_map(|at| {
          let (_, base, offset) = load(&code.steps[at])?;
          code.stack(at, base, offset)

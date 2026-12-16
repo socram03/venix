@@ -1,5 +1,13 @@
 //! The chat bar's button row, where `phoenix.ui.addComposerButton` draws.
 
+#[cfg(desktop_locators)]
+use iced_x86::{
+   Decoder,
+   DecoderOptions,
+   FlowControl,
+   OpKind,
+};
+
 use crate::{
    Found,
    index::{
@@ -174,12 +182,8 @@ pub fn attach_click(ix: &Index<'_>) -> Found<usize> {
    const VTABLE_CALL_MUT: usize = 0x20;
 
    let popover_tag = attach_popover_tag(ix)?;
-   let (bar, first_load) = attach_render(ix)?;
+   let (bar, ta_loads) = attach_render(ix)?;
    let bar_steps = bar.flat_steps();
-   let start_idx = bar_steps
-      .iter()
-      .position(|step| step.at == first_load)
-      .ok_or("ta-attach load not decoded in composer buttons")?;
    // Win64 wraps on_click with a FnOnce adapter before the FnMut closure.
    let call_slots: &[_] = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
       &[VTABLE_CALL_ONCE, VTABLE_CALL_MUT]
@@ -189,16 +193,20 @@ pub fn attach_click(ix: &Index<'_>) -> Found<usize> {
 
    let mut queue = std::collections::VecDeque::new();
    let mut seen = std::collections::BTreeSet::new();
-   for step in bar_steps
-      .iter()
-      .skip(start_idx)
-      .take(WINDOW)
-   {
-      if let Op::Call(callee) = step.op
-         && seen.insert(callee)
-      {
-         queue.push_back((callee, 0usize));
+   for load_site in ta_loads {
+      let Some(start_idx) = bar_steps.iter().position(|step| step.at == load_site) else {
+         continue;
+      };
+      for step in bar_steps.iter().skip(start_idx).take(WINDOW) {
+         if let Op::Call(callee) = step.op
+            && seen.insert(callee)
+         {
+            queue.push_back((callee, 0usize));
+         }
       }
+   }
+   if queue.is_empty() {
+      return Err("ta-attach load not decoded in composer buttons".into());
    }
 
    let mut matches = Vec::new();
@@ -249,10 +257,10 @@ pub fn attach_click(ix: &Index<'_>) -> Found<usize> {
                for &offset in call_slots {
                   if let Some(slot) = target.checked_add(offset)
                      && let Some(callee) = ix.image.read_usize(slot)
-                     && ix.function(callee).is_some_and(|f| f.start == callee)
-                     && seen.insert(callee)
+                     && let Some(resolved) = resolve_vtable_callee(ix, callee)
+                     && seen.insert(resolved)
                   {
-                     queue.push_back((callee, depth + 1));
+                     queue.push_back((resolved, depth + 1));
                   }
                }
             },
@@ -264,7 +272,35 @@ pub fn attach_click(ix: &Index<'_>) -> Found<usize> {
    one("composer attach click handler", &matches)
 }
 
-fn attach_render<'a>(ix: &'a Index<'a>) -> Found<(Func<'a>, usize)> {
+/// Resolves a vtable slot target to an indexed function entry, following short
+/// unindexed Win64 leaf adapters that tail-jump straight into the real handler.
+fn resolve_vtable_callee(ix: &Index<'_>, callee: usize) -> Option<usize> {
+   if ix.function(callee).is_some_and(|f| f.start == callee) {
+      return Some(callee);
+   }
+   #[cfg(desktop_locators)]
+   if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      let bytes = ix.image.read(callee, 64)?;
+      let mut decoder = Decoder::with_ip(64, bytes, callee as u64, DecoderOptions::NONE);
+      for _ in 0..8 {
+         if !decoder.can_decode() {
+            break;
+         }
+         let insn = decoder.decode();
+         match insn.flow_control() {
+            FlowControl::UnconditionalBranch if insn.op0_kind() == OpKind::NearBranch64 => {
+               let target = usize::try_from(insn.near_branch64()).ok()?;
+               return ix.function(target).is_some_and(|f| f.start == target).then_some(target);
+            },
+            FlowControl::Next => {},
+            _ => break,
+         }
+      }
+   }
+   None
+}
+
+fn attach_render<'a>(ix: &'a Index<'a>) -> Found<(Func<'a>, Vec<usize>)> {
    let ta_attach: Vec<_> = ix
       .text(b"ta-attach")
       .into_iter()
@@ -280,12 +316,16 @@ fn attach_render<'a>(ix: &'a Index<'a>) -> Found<(Func<'a>, usize)> {
    } else {
       bar
    };
-   let first_load = ta_attach
+   let mut loads: Vec<_> = ta_attach
       .into_iter()
       .filter(|site| (bar.start..bar.end).contains(site))
-      .min()
-      .ok_or("ta-attach load not found in composer buttons")?;
-   Ok((bar, first_load))
+      .collect();
+   loads.sort_unstable();
+   loads.dedup();
+   if loads.is_empty() {
+      return Err("ta-attach load not found in composer buttons".into());
+   }
+   Ok((bar, loads))
 }
 
 /// Reads the `ChatPaneView` popover-open tag offset (`== 2` when closed) from

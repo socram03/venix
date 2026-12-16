@@ -60,8 +60,9 @@ function detectSunbirdHome(): string {
     return join(base, "sunbird");
   }
   if (process.platform === "win32") {
-    const custom = "D:\\Apps\\Sunbird\\data";
-    if (existsSync(custom)) return custom;
+    for (const custom of ["S:\\Apps\\Sunbird\\data", "D:\\Apps\\Sunbird\\data"]) {
+      if (existsSync(custom)) return custom;
+    }
     const appData = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
     return join(appData, "libdiscord", "sunbird");
   }
