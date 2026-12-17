@@ -74,6 +74,7 @@ export interface LoadedPluginHarness {
   favoriteEmojiSets: string[][];
   losslessMediaModes: string[];
   betterUploadEnabled: boolean;
+  alwaysTrustConfigs: { domain: boolean; protocol: boolean }[];
   codeHighlightConfigs: unknown[];
   shortcuts: { key: string; ctrl?: boolean; shift?: boolean; alt?: boolean; run(): void }[];
   localMessages: {
@@ -201,6 +202,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
   const triggeredActions: { messageId: string; action: "reply" | "edit" }[] = [];
   const favoriteEmojiSets: string[][] = [];
   const losslessMediaModes: string[] = [];
+  const alwaysTrustConfigs: { domain: boolean; protocol: boolean }[] = [];
   const codeHighlightConfigs: unknown[] = [];
   const shortcuts: LoadedPluginHarness["shortcuts"] = [];
   const gatewayHooks = new Map<string, Phoenix.Hooks<unknown>[]>();
@@ -581,6 +583,17 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
           harness.betterUploadEnabled = false;
         };
       },
+      setAlwaysTrust(options?: { domain?: boolean; protocol?: boolean }) {
+        const entry = {
+          domain: options?.domain ?? true,
+          protocol: options?.protocol ?? true,
+        };
+        alwaysTrustConfigs.push(entry);
+        return () => {
+          const idx = alwaysTrustConfigs.indexOf(entry);
+          if (idx >= 0) alwaysTrustConfigs.splice(idx, 1);
+        };
+      },
       setCodeHighlightTheme(config: unknown) {
         codeHighlightConfigs.push(config);
         return () => {
@@ -655,6 +668,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     favoriteEmojiSets,
     losslessMediaModes,
     betterUploadEnabled: false,
+    alwaysTrustConfigs,
     codeHighlightConfigs,
     shortcuts,
     localMessages,

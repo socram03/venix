@@ -223,7 +223,6 @@ const removeTab = phoenix.ui.addProfileTab({
         label: url ? "Copy URL" : "Copy Name",
         onPress() {
           phoenix.ui.copy(url ?? acc.name);
-          phoenix.ui.toast(`Copied ${platformLabel(acc.type)}`);
         },
       });
 

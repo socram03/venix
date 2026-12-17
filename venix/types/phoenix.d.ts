@@ -1855,6 +1855,7 @@ declare namespace Phoenix {
     /// Makes left-clicking the composer's `+` button open the native file picker directly, while
     /// Shift+click opens the `+` menu, until the returned function runs. Desktop only.
     enableBetterUploadButton?(): Remover;
+    setAlwaysTrust?(options?: boolean | { domain?: boolean; protocol?: boolean }): Remover;
     /// Overrides chat codeblock syntax highlighting with a 24-bit truecolor Shiki-style theme
     /// palette until the returned function runs. Desktop only; no-op on mobile.
     setCodeHighlightTheme?(

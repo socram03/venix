@@ -6,6 +6,7 @@ import {
 } from "./harness";
 
 const EXPECTED_PLUGINS = [
+  "always-trust",
   "better-upload-button",
   "copy-user-urls",
   "favorite-emoji-first",
@@ -57,15 +58,17 @@ describe("copy-user-urls", () => {
       currentUserId: "999999999999999999",
     });
     expect(h.copied).toEqual(["<https://discord.com/users/123456789012345678>"]);
-    expect(h.toasts).toEqual(["Copied user URL"]);
+    expect(h.toasts).toEqual([]);
 
     h.settingsValues.angleBrackets = false;
+    h.settingsValues.showToast = true;
     action.onPress?.({
       target: "user",
       id: "123456789012345678",
       currentUserId: null,
     });
     expect(h.copied[1]).toBe("https://discord.com/users/123456789012345678");
+    expect(h.toasts).toEqual(["Copied user URL"]);
 
     h.unload();
     expect(h.menuActions).toHaveLength(0);
@@ -700,7 +703,7 @@ describe("read-all", () => {
     expect(h.apiCalls[0]?.body).toEqual({
       read_states: [{ channel_id: c1, message_id: "500", read_state_type: 0 }],
     });
-    expect(h.toasts[0]).toBe("Marked 1 server as read (1 blacklisted, 1 muted skipped)");
+    expect(h.toasts).toEqual([]);
 
     h.unload();
     expect(h.serverListButtons).toHaveLength(0);
@@ -802,6 +805,27 @@ describe("no-screenshare-preview", () => {
 
     h.unload();
     expect(h.requestHooks).toHaveLength(0);
+  });
+});
+
+describe("always-trust", () => {
+  test("enables domain and protocol link trust, reacts to setting changes, and releases on unload", () => {
+    const h = loadBuiltPlugin("always-trust");
+    expect(h.banner.platform).toEqual(["desktop"]);
+    expect(h.banner.permissions.size).toBe(0);
+    expect(h.alwaysTrustConfigs).toEqual([{ domain: true, protocol: true }]);
+
+    h.setSetting("protocol", false);
+    expect(h.alwaysTrustConfigs).toEqual([{ domain: true, protocol: false }]);
+
+    h.setSetting("domain", false);
+    expect(h.alwaysTrustConfigs).toEqual([]);
+
+    h.setSetting("domain", true);
+    expect(h.alwaysTrustConfigs).toEqual([{ domain: true, protocol: false }]);
+
+    h.unload();
+    expect(h.alwaysTrustConfigs).toEqual([]);
   });
 });
 

@@ -20,7 +20,7 @@ Both launchers auto-update the loader and themselves from `https://socram03.gith
 
 ### 2. Sync plugins & settings
 
-Install the full plugin set (`venix/profile.json`: 15 Venix JS plugins + 12 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
+Install the full plugin set (`venix/profile.json`: 16 Venix JS plugins + 12 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
 
 ```sh
 cd venix
@@ -39,6 +39,7 @@ https://github.com/socram03/venix/releases/download/venix-latest/external.json
 
 | Plugin | Permissions | Description |
 | --- | --- | --- |
+| `always-trust` | none | Automatically trusts external domains and URL protocols to skip Discord's "Leaving Discord / Trust this domain" confirmation modal. |
 | `better-upload-button` | none | Single-click `+` opens the native file picker directly; Shift+click or right-click opens the attachment menu. |
 | `copy-user-urls` | none | Adds **Copy User URL** to user context menus. |
 | `favorite-emoji-first` | none | Prioritizes configured favorite emojis at the top of `:` autocomplete. |
@@ -61,9 +62,9 @@ On top of upstream `sunbird-tools/sunbird`, this fork adds:
 
 - **Native GPUI message cards** (`crates/runtime-desktop/src/gpui/card.rs`) for `message-link-embeds`, including syntax-highlighted codeblocks with copy buttons and clickable origin pills.
 - **Truecolor codeblock highlighter** (`setCodeHighlightTheme`) with Shiki-compatible themes.
-- **Composer & input hooks:** `enableBetterUploadButton` (left-click picker / Shift+click & right-click menu), `getComposerText`, `insertComposer`, and `triggerMessageAction`.
-- **Autocomplete & media hooks:** ARM64 + Win64 autocomplete hook with `setFavoriteEmojis`, and `setLosslessMedia`.
-- **UX tweaks:** compact plain toasts (`280px`, `2.5s`) and instant `message-logger` **Clear Message Logs** (skips the confirmation modal).
+- **Composer & input hooks:** `enableBetterUploadButton` (left-click picker / Shift+click & right-click menu), `getComposerText`, `insertComposer`, `triggerMessageAction`, and an attachment tile quick-toggle button for `anonymise-file-names`.
+- **Link trust, autocomplete & media hooks:** `setAlwaysTrust` (domain/protocol trust bypass for `always-trust`), ARM64 + Win64 autocomplete hook with `setFavoriteEmojis`, and `setLosslessMedia`.
+- **UX tweaks:** native context-menu section integration, Venix first-party catalog badge, immediate install progress/toast feedback in the Plugin Catalog, compact plain toasts (`280px`, `2.5s`), and instant `message-logger` **Clear Message Logs**.
 - **Self-hosted auto-updater:** points loader/launcher updates at `socram03.github.io/venix` and `socram03/venix` releases while preserving upstream plugin catalogs.
 
 ## Repository Layout & Development
@@ -86,6 +87,6 @@ cargo test -p phoenix-runtime -p phoenix-sigs --lib
 
 ## Automated Releases & Upstream Sync
 
-- **[`venix-plugins.yml`](.github/workflows/venix-plugins.yml):** triggers on `venix/**` changes (~15s), validates & builds all 15 JS bundles, and updates the rolling `venix-latest` GitHub Release.
+- **[`venix-plugins.yml`](.github/workflows/venix-plugins.yml):** triggers on `venix/**` changes (~15s), validates & builds all 16 JS bundles, and updates the rolling `venix-latest` GitHub Release.
 - **[`venix-release.yml`](.github/workflows/venix-release.yml):** triggers on Rust/loader/script changes (ignores `venix/**` and `*.md`), compiles native `macos-latest` (`arm64`) + `windows-latest` (`x86_64`), publishes `v<version>` as `latest`, and deploys `https://socram03.github.io/venix/`.
 - **[`upstream-sync.yml`](.github/workflows/upstream-sync.yml):** runs weekly on Mondays, merges `sunbird-tools/sunbird` `main` into `main`, runs Clippy (`-D warnings`) + unit tests, pushes on success, and triggers `venix-release.yml` (or opens an Issue on conflicts/failures).

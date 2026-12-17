@@ -204,7 +204,6 @@ const removeTab = phoenix.ui.addProfileTab({
         label: "Copy Link",
         onPress() {
           phoenix.ui.copy(`https://discord.com/channels/@me/${group.channelId}`);
-          phoenix.ui.toast(`Copied link to ${group.name}`);
         },
       });
 

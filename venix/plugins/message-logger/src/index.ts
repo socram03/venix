@@ -870,11 +870,9 @@ const viewHistoryAction = phoenix.ui.addMessageAction({
       .then((picked) => {
         if (picked === 0) {
           phoenix.ui.copy(text);
-          phoenix.ui.toast("Copied edit history");
         } else if (picked === 1) {
           const original = rec.edits[0]?.content ?? rec.content;
           phoenix.ui.copy(original);
-          phoenix.ui.toast("Copied original message");
         }
       });
   },

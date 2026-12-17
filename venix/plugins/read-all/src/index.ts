@@ -78,10 +78,6 @@ const settings = phoenix.settings.define({
 
 let busy = false;
 
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? "" : "s"}`;
-}
-
 function isMuteActive(
   muted: boolean | undefined,
   muteConfig: { end_time?: string | null } | null | undefined,
@@ -188,11 +184,6 @@ async function markAllRead(): Promise<void> {
 
     const ackItems: { channel_id: string; message_id: string; read_state_type: number }[] = [];
     const seenChannels = new Set<string>();
-    const markedGuilds = new Set<string>();
-    let markedDms = 0;
-    let skippedDms = 0;
-    const skippedBlacklisted = new Set<string>();
-    const skippedMuted = new Set<string>();
 
     for (const row of unread) {
       const channelId = row.channel_id ? String(row.channel_id) : null;
@@ -203,55 +194,29 @@ async function markAllRead(): Promise<void> {
 
       if (!guildId) {
         if (!settings.includeDms) {
-          skippedDms += 1;
           continue;
         }
         seenChannels.add(channelId);
         ackItems.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
-        markedDms += 1;
         continue;
       }
 
       if (blacklist.has(guildId)) {
-        skippedBlacklisted.add(guildId);
         continue;
       }
       if (mutedGuilds.has(guildId) || mutedChannels.has(channelId)) {
-        skippedMuted.add(guildId);
         continue;
       }
 
       seenChannels.add(channelId);
       ackItems.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
-      markedGuilds.add(guildId);
-    }
-
-    const skippedNotes: string[] = [];
-    if (skippedBlacklisted.size > 0) {
-      skippedNotes.push(`${skippedBlacklisted.size} blacklisted`);
-    }
-    if (skippedMuted.size > 0) {
-      skippedNotes.push(`${skippedMuted.size} muted`);
     }
 
     if (ackItems.length === 0) {
-      if (skippedNotes.length > 0) {
-        phoenix.ui.toast(`No servers marked as read (${skippedNotes.join(", ")})`);
-      } else if (skippedDms > 0) {
-        phoenix.ui.toast(`No unread servers (${plural(skippedDms, "unread DM")} left untouched)`);
-      } else {
-        phoenix.ui.toast("Nothing unread");
-      }
       return;
     }
 
     await sendBatchesFast(ackItems);
-
-    const parts: string[] = [];
-    if (markedGuilds.size > 0) parts.push(plural(markedGuilds.size, "server"));
-    if (markedDms > 0) parts.push(plural(markedDms, "DM"));
-    const suffix = skippedNotes.length > 0 ? ` (${skippedNotes.join(", ")} skipped)` : "";
-    phoenix.ui.toast(`Marked ${parts.join(" and ")} as read${suffix}`);
   } catch (err) {
     const reason = formatError(err);
     phoenix.log.warn(`read-all: failed to mark as read: ${reason}`);

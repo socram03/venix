@@ -95,7 +95,6 @@ const composerButton = phoenix.ui.addComposerButton({
       if (!channelId) return;
       const text = phoenix.ui.getComposerText();
       if (!text || !text.trim()) {
-        phoenix.ui.toast("Nothing in the message box to preview");
         return;
       }
       await showPreview(channelId, text);

@@ -9,7 +9,7 @@ const settings = phoenix.settings.define({
     type: "switch",
     title: "Show toast confirmation",
     description: "Display a brief notification after copying the URL",
-    default: true,
+    default: false,
   },
 });
 
