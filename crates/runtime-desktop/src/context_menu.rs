@@ -4,8 +4,8 @@
 //! Hooks Discord's `MessageContextMenu` item builder (called by both the
 //! right-click context menu and the `...` message action popover), reads
 //! `message_id` and `channel_id` from the input before Discord consumes it,
-//! and appends a native `MenuItem::Separator` plus each visible plugin
-//! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback.
+//! and integrates each visible plugin `MenuItem::Action` directly into its
+//! matching native menu section with a native `Rc<dyn Fn>` click callback.
 //!
 //! The menus on a person, a channel and a server reuse those item
 //! constructors: only their builders differ, and each takes its target's id
@@ -177,6 +177,8 @@ static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), 
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
+/// Inline id byte offset inside an [`ItemMenu`] row, probed once from `new`.
+static ITEM_MENU_ID_OFFSET: OnceLock<Option<usize>> = OnceLock::new();
 /// The id prefix of the rows [`append_item_rows`] adds, short enough that
 /// `smol_str` keeps the whole id inline.
 const ITEM_ID: &str = "sb-";
@@ -1191,38 +1193,324 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
    (actions, visible)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuSlot {
+   is_separator: bool,
+   id:           Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionGroup {
+   Media,
+   Copy,
+   Danger,
+   General,
+}
+
+fn read_inline_id(item: &[u8], id_at: usize) -> Option<String> {
+   let len = usize::from(*item.get(id_at)?);
+   if len == 0 || len >= size_of::<Text>() {
+      return None;
+   }
+   let text = std::str::from_utf8(item.get(id_at + 1..id_at + 1 + len)?).ok()?;
+   Some(text.to_owned())
+}
+
+fn snapshot_menu_slots(syms: &MenuSymbols, vec: *const RawMenuVec) -> Vec<MenuSlot> {
+   // SAFETY: `vec` is the live `Vec<MenuItem>` just returned by Discord's builder.
+   let (ptr, len) = unsafe { ((*vec).ptr, (*vec).len) };
+   let size = syms.layout.size;
+   if ptr.is_null() || len == 0 || size == 0 {
+      return Vec::new();
+   }
+   // SAFETY: `ptr` holds `len` contiguous `size`-byte `MenuItem` values.
+   let raw = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len * size) };
+   raw.chunks_exact(size)
+      .map(|item| {
+         let tag = item
+            .get(0..8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes);
+         let is_separator = syms.separator_tag.is_some() && tag == syms.separator_tag;
+         let id = if tag == Some(syms.layout.action_tag) {
+            syms.id_offset.and_then(|id_at| read_inline_id(item, id_at))
+         } else {
+            None
+         };
+         MenuSlot { is_separator, id }
+      })
+      .collect()
+}
+
+fn snapshot_item_menu_slots(
+   layout: &ItemMenu,
+   vec: *const RawMenuVec,
+   id_offset: Option<usize>,
+) -> Vec<MenuSlot> {
+   // SAFETY: `vec` is the live `Vec<Item>` handed to Discord's rows step.
+   let (ptr, len) = unsafe { ((*vec).ptr, (*vec).len) };
+   let size = layout.size;
+   if ptr.is_null() || len == 0 || size == 0 {
+      return Vec::new();
+   }
+   // SAFETY: `ptr` holds `len` contiguous `size`-byte `ItemMenu` values.
+   let raw = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len * size) };
+   raw.chunks_exact(size)
+      .map(|item| MenuSlot {
+         is_separator: false,
+         id:           id_offset.and_then(|id_at| read_inline_id(item, id_at)),
+      })
+      .collect()
+}
+
+fn classify_action(action: &ActionMeta) -> ActionGroup {
+   const MEDIA_WORDS: &[&str] = &[
+      "image", "imagen", "reverse", "avatar", "banner", "gif", "sticker", "emoji", "media",
+   ];
+   if action.danger {
+      return ActionGroup::Danger;
+   }
+   let lower = action.label.to_ascii_lowercase();
+   if lower.starts_with("copy ") || lower.starts_with("copiar ") {
+      return ActionGroup::Copy;
+   }
+   if MEDIA_WORDS.iter().any(|word| lower.contains(word)) {
+      return ActionGroup::Media;
+   }
+   ActionGroup::General
+}
+
+fn after_last(slots: &[MenuSlot], ids: &[&str]) -> Option<usize> {
+   slots
+      .iter()
+      .rposition(|slot| slot.id.as_deref().is_some_and(|id| ids.contains(&id)))
+      .map(|idx| idx + 1)
+}
+
+fn before_first(slots: &[MenuSlot], ids: &[&str]) -> Option<usize> {
+   slots
+      .iter()
+      .position(|slot| slot.id.as_deref().is_some_and(|id| ids.contains(&id)))
+}
+
+fn before_id_section(slots: &[MenuSlot], ids: &[&str]) -> Option<usize> {
+   let idx = before_first(slots, ids)?;
+   if idx > 0 && slots[idx - 1].is_separator {
+      Some(idx - 1)
+   } else {
+      Some(idx)
+   }
+}
+
+fn first_separator(slots: &[MenuSlot]) -> Option<usize> {
+   slots.iter().position(|slot| slot.is_separator)
+}
+
+fn last_separator(slots: &[MenuSlot]) -> Option<usize> {
+   slots.iter().rposition(|slot| slot.is_separator)
+}
+
+fn placement_index(kind: MenuTarget, group: ActionGroup, slots: &[MenuSlot]) -> usize {
+   if slots.is_empty() {
+      return 0;
+   }
+   match kind {
+      MenuTarget::Message => message_placement(group, slots),
+      MenuTarget::User => user_placement(group, slots),
+      MenuTarget::Channel => channel_placement(group, slots),
+      MenuTarget::Guild => guild_placement(group, slots),
+   }
+}
+
+fn message_placement(group: ActionGroup, slots: &[MenuSlot]) -> usize {
+   const MEDIA_IDS: &[&str] = &[
+      "copy-image",
+      "save-image",
+      "share-image",
+      "open-image-link",
+      "save-voice-message-audio",
+      "video-stats-for-nerds",
+      "copy-native-link",
+      "open-native-link",
+   ];
+   const COPY_PRIMARY_IDS: &[&str] = &["copy-link", "share-link", "copy-text"];
+   const COPY_MEDIA_IDS: &[&str] = &["copy-native-link", "copy-image"];
+   const PRIMARY_IDS: &[&str] = &[
+      "copy-link",
+      "share-link",
+      "mark-unread",
+      "bookmark",
+      "pin",
+      "copy-text",
+      "thread",
+      "forward",
+      "reply",
+      "edit",
+   ];
+   const DELETE_IDS: &[&str] = &["delete", "delete-message"];
+   const REPORT_IDS: &[&str] = &["report", "report-to-mod"];
+   const DEV_IDS: &[&str] = &["copy-message-id", "copy-id", "copy-item-id"];
+
+   let fallback_primary = || {
+      after_last(slots, PRIMARY_IDS)
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .or_else(|| first_separator(slots))
+         .unwrap_or(slots.len())
+   };
+   match group {
+      ActionGroup::Media => after_last(slots, MEDIA_IDS).unwrap_or_else(fallback_primary),
+      ActionGroup::Copy => after_last(slots, COPY_PRIMARY_IDS)
+         .or_else(|| after_last(slots, COPY_MEDIA_IDS))
+         .unwrap_or_else(fallback_primary),
+      ActionGroup::Danger => after_last(slots, DELETE_IDS)
+         .or_else(|| before_first(slots, REPORT_IDS))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .or_else(|| last_separator(slots))
+         .unwrap_or_else(fallback_primary),
+      ActionGroup::General => fallback_primary(),
+   }
+}
+
+fn user_placement(group: ActionGroup, slots: &[MenuSlot]) -> usize {
+   const PROFILE_IDS: &[&str] = &[
+      "copy-link",
+      "copy-username",
+      "note",
+      "message-user",
+      "user-profile",
+      "user-profile-overlay",
+   ];
+   const DANGER_IDS: &[&str] = &["ignore", "block", "close-dm", "mute"];
+   const DEV_IDS: &[&str] = &["copy-user-id", "copy-id"];
+
+   match group {
+      ActionGroup::Copy | ActionGroup::Media | ActionGroup::General => after_last(slots, PROFILE_IDS)
+         .or_else(|| first_separator(slots))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .unwrap_or(slots.len()),
+      ActionGroup::Danger => after_last(slots, DANGER_IDS)
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .or_else(|| last_separator(slots))
+         .unwrap_or(slots.len()),
+   }
+}
+
+fn channel_placement(group: ActionGroup, slots: &[MenuSlot]) -> usize {
+   const COPY_IDS: &[&str] = &["copy-link", "copy-channel-link"];
+   const TOP_IDS: &[&str] = &["mark-channel-read", "mute-channel"];
+   const MANAGE_IDS: &[&str] = &["delete-channel", "edit-channel"];
+   const DEV_IDS: &[&str] = &["copy-channel-id", "copy-id"];
+
+   match group {
+      ActionGroup::Copy => after_last(slots, COPY_IDS)
+         .or_else(|| first_separator(slots))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .unwrap_or(slots.len()),
+      ActionGroup::Danger => after_last(slots, MANAGE_IDS)
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .or_else(|| last_separator(slots))
+         .unwrap_or(slots.len()),
+      ActionGroup::Media | ActionGroup::General => after_last(slots, TOP_IDS)
+         .or_else(|| first_separator(slots))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .unwrap_or(slots.len()),
+   }
+}
+
+fn guild_placement(group: ActionGroup, slots: &[MenuSlot]) -> usize {
+   const TOP_IDS: &[&str] = &["mark-guild-read", "invite-to-server", "privacy"];
+   const COPY_IDS: &[&str] = &["copy-link", "invite-to-server"];
+   const DANGER_IDS: &[&str] = &["leave-guild", "leave-server", "report-server"];
+   const DEV_IDS: &[&str] = &["copy-server-id", "copy-id"];
+
+   match group {
+      ActionGroup::Copy => after_last(slots, COPY_IDS)
+         .or_else(|| first_separator(slots))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .unwrap_or_else(|| 1.min(slots.len())),
+      ActionGroup::Danger => before_first(slots, DANGER_IDS)
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .or_else(|| last_separator(slots))
+         .unwrap_or(slots.len()),
+      ActionGroup::Media | ActionGroup::General => after_last(slots, TOP_IDS)
+         .or_else(|| first_separator(slots))
+         .or_else(|| before_id_section(slots, DEV_IDS))
+         .unwrap_or_else(|| 1.min(slots.len())),
+   }
+}
+
+fn effective_index(anchor: usize, inserted: &[usize]) -> usize {
+   anchor + inserted.iter().filter(|&&prev| prev <= anchor).count()
+}
+
+/// Pushes one `item_size`-byte element into `vec` via `push` and moves it to
+/// `index` by rotating the tail slice `[index..new_len]`.
+///
+/// # Safety
+///
+/// `vec` must point to a live Discord `Vec<T>` whose elements are `item_size`
+/// bytes wide and trivially relocatable (standard Rust `Vec` move semantics).
+unsafe fn insert_menu_item(
+   vec: *mut RawMenuVec,
+   item_size: usize,
+   index: usize,
+   push: impl FnOnce(),
+) {
+   // SAFETY: caller guarantees `vec` is live.
+   let old_len = unsafe { (*vec).len };
+   push();
+   // SAFETY: `push` updated `vec` in place via Discord's own `Vec::push`.
+   let (ptr, new_len) = unsafe { ((*vec).ptr, (*vec).len) };
+   if new_len != old_len + 1 || ptr.is_null() || item_size == 0 || index >= old_len {
+      return;
+   }
+   let tail_bytes = (new_len - index) * item_size;
+   // SAFETY: `ptr` holds `new_len` contiguous `item_size`-byte elements.
+   let tail = unsafe {
+      std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(index * item_size), tail_bytes)
+   };
+   tail.rotate_right(item_size);
+}
+
 fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
    if visible.is_empty() {
       return;
    }
 
-   // Push a native separator first if the menu already has Discord's own items.
-   // SAFETY: `vec` is the live `Vec<MenuItem>` just returned by `orig_build`.
-   let has_existing = unsafe { (*vec).len > 0 };
-   if has_existing && let Some(tag) = syms.separator_tag {
-      let mut sep = RawMenuItem::zeroed();
-      sep.put(0, tag);
-      // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
-      unsafe { syms.vec_push.push(vec.cast(), sep.as_mut_ptr()) };
-   }
+   let slots = snapshot_menu_slots(syms, vec);
+   let mut inserted = Vec::with_capacity(visible.len());
+   let kind = target.kind();
 
    for action in &visible {
+      let anchor = placement_index(kind, classify_action(action), &slots);
       let mut children = actions
          .iter()
          .filter(|child| child.parent == Some(action.id))
          .peekable();
       if children.peek().is_none() {
          if let Some(mut item) = action_item(syms, action, target) {
-            // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-            unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
+            let at = effective_index(anchor, &inserted);
+            // SAFETY: `vec` is the live `Vec<MenuItem>` of `syms.layout.size`-byte items.
+            unsafe {
+               insert_menu_item(vec, syms.layout.size, at, || {
+                  syms.vec_push.push(vec.cast(), item.as_mut_ptr());
+               });
+            }
+            inserted.push(anchor);
          }
       } else if let Some(mut item) = syms
          .submenu
          .and_then(|submenu| submenu_item(syms, &submenu, action, target))
       {
-         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-         unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
+         let at = effective_index(anchor, &inserted);
+         // SAFETY: `vec` is the live `Vec<MenuItem>` of `syms.layout.size`-byte items.
+         unsafe {
+            insert_menu_item(vec, syms.layout.size, at, || {
+               syms.vec_push.push(vec.cast(), item.as_mut_ptr());
+            });
+         }
+         inserted.push(anchor);
       } else {
          // Without one of Discord's submenus to copy, the children go flat.
          let mut inline: Vec<ActionMeta> = children.cloned().collect();
@@ -1232,19 +1520,44 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
          });
          for child in &inline {
             if let Some(mut item) = action_item(syms, child, target) {
-               // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-               unsafe { syms.vec_push.push(vec.cast(), item.as_mut_ptr()) };
+               let at = effective_index(anchor, &inserted);
+               // SAFETY: `vec` is the live `Vec<MenuItem>` of `syms.layout.size`-byte items.
+               unsafe {
+                  insert_menu_item(vec, syms.layout.size, at, || {
+                     syms.vec_push.push(vec.cast(), item.as_mut_ptr());
+                  });
+               }
+               inserted.push(anchor);
             }
          }
       }
    }
 }
 
-/// Appends `target`'s plugin rows as [`ItemMenu`] items. Their ids carry a
-/// click token, which [`select_detour`] turns into the row's handler. These
-/// items have no submenus to copy, so children go flat.
+fn probe_item_menu_id_offset(layout: &ItemMenu, new: ItemNewFn, text: TextFn) -> Option<usize> {
+   const PROBE: &[u8] = b"zq";
+   let mut label: Text = [0; 3];
+   let mut item = RawMenuItem::zeroed();
+   // SAFETY: both `""` and `"zq"` stay inline in `smol_str`, so `item` owns no heap data.
+   unsafe {
+      text(&raw mut label, b"".as_ptr(), 0);
+      new(&raw mut item, PROBE.as_ptr(), PROBE.len(), &raw const label);
+   }
+   // SAFETY: `item` is `SCRATCH_CAP` bytes, which `layout.size` fits.
+   let bytes = unsafe { std::slice::from_raw_parts(item.as_mut_ptr(), layout.size) };
+   bytes
+      .windows(PROBE.len() + 1)
+      .position(|window| window[0] as usize == PROBE.len() && &window[1..] == PROBE)
+}
+
+/// Inserts `target`'s plugin rows as [`ItemMenu`] items into their matching
+/// section. Their ids carry a click token, which [`select_detour`] turns into
+/// the row's handler. These items have no submenus to copy, so children go flat.
 fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
+   if visible.is_empty() {
+      return;
+   }
    // SAFETY: `sigs` found each as the function of this shape.
    let (push, new, text) = unsafe {
       (
@@ -1253,6 +1566,11 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
          std::mem::transmute::<usize, TextFn>(layout.text),
       )
    };
+   let id_offset = *ITEM_MENU_ID_OFFSET.get_or_init(|| probe_item_menu_id_offset(layout, new, text));
+   let slots = snapshot_item_menu_slots(layout, vec, id_offset);
+   let mut inserted = Vec::new();
+   let kind = target.kind();
+
    let mut rows = Vec::new();
    for action in &visible {
       let mut children = actions
@@ -1271,6 +1589,8 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       }
    }
    for action in rows {
+      let anchor = placement_index(kind, classify_action(&action), &slots);
+      let at = effective_index(anchor, &inserted);
       let token = register_click(PendingClick {
          action: action.id,
          target,
@@ -1280,13 +1600,16 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       let mut item = RawMenuItem::zeroed();
       // SAFETY: `text` fills the 24-byte `label` from the string; `new` builds
       // a `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits, taking
-      // the label; `push` moves the item into the live `Vec` the rows step was
-      // handed.
+      // the label; `insert_menu_item` pushes via Discord's `Vec::push` and
+      // rotates the new element into `at`.
       unsafe {
          text(&raw mut label, action.label.as_ptr(), action.label.len());
          new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
-         push.push(vec.cast(), item.as_mut_ptr());
+         insert_menu_item(vec, layout.size, at, || {
+            push.push(vec.cast(), item.as_mut_ptr());
+         });
       }
+      inserted.push(anchor);
    }
 }
 
@@ -1842,4 +2165,175 @@ fn press_item(
    // SAFETY: `vec` is the builder's `Vec<MenuItem>`, whose items stay allocated.
    unsafe { (*vec).len = 0 };
    true
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn sep() -> MenuSlot {
+      MenuSlot {
+         is_separator: true,
+         id:           None,
+      }
+   }
+
+   fn row(id: &str) -> MenuSlot {
+      MenuSlot {
+         is_separator: false,
+         id:           Some(id.to_owned()),
+      }
+   }
+
+   fn anon() -> MenuSlot {
+      MenuSlot {
+         is_separator: false,
+         id:           None,
+      }
+   }
+
+   fn meta(label: &str, danger: bool) -> ActionMeta {
+      ActionMeta {
+         id:          1,
+         label:       label.to_owned(),
+         icon:        None,
+         danger,
+         priority:    0,
+         has_visible: false,
+         kind:        MenuTarget::Message,
+         parent:      None,
+         owner:       Owner::Js,
+      }
+   }
+
+   #[test]
+   fn message_menu_places_actions_in_natural_groups() {
+      let slots = vec![
+         row("add-reaction"),
+         row("edit"),
+         row("reply"),
+         row("copy-text"),
+         row("copy-link"),
+         sep(),
+         row("copy-image"),
+         row("save-image"),
+         sep(),
+         row("delete"),
+         row("report"),
+         sep(),
+         row("copy-message-id"),
+      ];
+
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("Reverse image search", false)), &slots),
+         8,
+         "media action lands right after save-image"
+      );
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("Copy Message JSON", false)), &slots),
+         5,
+         "copy action lands right after copy-link"
+      );
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("View Edit History", false)), &slots),
+         5,
+         "general action lands at end of main action block"
+      );
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("Clear Message History", true)), &slots),
+         10,
+         "danger action lands right after delete"
+      );
+   }
+
+   #[test]
+   fn message_menu_media_falls_back_to_primary_when_no_media_rows() {
+      let slots = vec![
+         row("reply"),
+         row("copy-text"),
+         row("copy-link"),
+         sep(),
+         row("report"),
+         sep(),
+         row("copy-message-id"),
+      ];
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("Reverse image search", false)), &slots),
+         3
+      );
+      assert_eq!(
+         placement_index(MenuTarget::Message, classify_action(&meta("Clear Message History", true)), &slots),
+         4,
+         "danger action lands right before report when delete is absent"
+      );
+   }
+
+   #[test]
+   fn user_and_channel_menus_keep_actions_above_copy_id() {
+      let user = vec![
+         row("user-profile"),
+         row("message-user"),
+         row("note"),
+         sep(),
+         row("ignore"),
+         row("block"),
+         sep(),
+         row("copy-id"),
+      ];
+      assert_eq!(
+         placement_index(MenuTarget::User, classify_action(&meta("Copy User URL", false)), &user),
+         3
+      );
+      assert_eq!(
+         placement_index(MenuTarget::User, classify_action(&meta("Ignore Calls", true)), &user),
+         6
+      );
+
+      let channel = vec![
+         row("mark-channel-read"),
+         sep(),
+         row("mute-channel"),
+         row("edit-channel"),
+         sep(),
+         row("copy-id"),
+      ];
+      assert_eq!(
+         placement_index(MenuTarget::Channel, classify_action(&meta("Clear Message Log", true)), &channel),
+         4
+      );
+   }
+
+   #[test]
+   fn separator_fallback_works_without_readable_ids() {
+      let slots = vec![anon(), anon(), sep(), anon(), sep(), anon()];
+      assert_eq!(placement_index(MenuTarget::Message, ActionGroup::General, &slots), 2);
+      assert_eq!(placement_index(MenuTarget::Message, ActionGroup::Danger, &slots), 4);
+   }
+
+   #[test]
+   fn insert_menu_item_rotates_multiple_anchors_in_stable_order() {
+      let mut backing: Vec<u64> = vec![10, 20, 30];
+      backing.reserve(8);
+      let mut raw = RawMenuVec {
+         cap: backing.capacity(),
+         ptr: backing.as_mut_ptr().cast(),
+         len: backing.len(),
+      };
+      let mut inserted = Vec::new();
+      let plan = [(2usize, 200u64), (1, 100), (2, 201), (1, 101)];
+      for (anchor, value) in plan {
+         let at = effective_index(anchor, &inserted);
+         // SAFETY: `backing` has spare capacity for all pushes and `u64` items are 8 bytes.
+         unsafe {
+            insert_menu_item(&raw mut raw, size_of::<u64>(), at, || {
+               backing.push(value);
+               raw.cap = backing.capacity();
+               raw.ptr = backing.as_mut_ptr().cast();
+               raw.len = backing.len();
+            });
+         }
+         inserted.push(anchor);
+      }
+      assert_eq!(backing, vec![10, 100, 101, 20, 200, 201, 30]);
+   }
 }
