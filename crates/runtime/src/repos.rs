@@ -228,14 +228,35 @@ pub fn index_url(input: &str) -> Result<String, RepoError> {
    }
 }
 
-/// `owner/repo` for a GitHub release index, else `url`.
+/// `owner/repo` for a GitHub release index (latest or tagged), else `url`.
 #[must_use]
 pub fn label(url: &str) -> String {
-   url.strip_prefix("https://github.com/")
-      .and_then(|rest| rest.strip_suffix("/releases/latest/download/external.json"))
-      .filter(|repo| repo.split('/').count() == 2)
-      .unwrap_or(url)
-      .to_owned()
+   if let Some(repo) = github_repo(url) {
+      return repo.to_owned();
+   }
+   url.to_owned()
+}
+
+/// Whether `url` is this fork's own first-party Venix plugin repository.
+#[must_use]
+pub fn is_first_party(url: &str) -> bool {
+   github_repo(url).is_some_and(|repo| repo.eq_ignore_ascii_case("socram03/venix"))
+      || url.starts_with("https://socram03.github.io/venix/")
+}
+
+fn github_repo(url: &str) -> Option<&str> {
+   let rest = url.strip_prefix("https://github.com/")?;
+   let repo = if let Some(repo) = rest.strip_suffix("/releases/latest/download/external.json") {
+      repo
+   } else {
+      let before = rest.strip_suffix("/external.json")?;
+      let (repo, tag) = before.split_once("/releases/download/")?;
+      if tag.is_empty() || tag.contains('/') {
+         return None;
+      }
+      repo
+   };
+   (repo.split('/').count() == 2).then_some(repo)
 }
 
 /// The plugins index `index` lists. An entry that names no safe plugin or
@@ -749,5 +770,17 @@ mod tests {
          sha256(b"abc"),
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
       );
+   }
+
+   #[test]
+   fn labels_tagged_github_releases_and_recognizes_venix() {
+      let venix = "https://github.com/socram03/venix/releases/download/venix-latest/external.json";
+      assert_eq!(label(venix), "socram03/venix");
+      assert!(is_first_party(venix));
+      assert!(is_first_party("https://socram03.github.io/venix/external.json"));
+
+      let other = "https://github.com/someone/plugins/releases/download/v1/external.json";
+      assert_eq!(label(other), "someone/plugins");
+      assert!(!is_first_party(other));
    }
 }

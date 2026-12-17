@@ -511,6 +511,15 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?,
    )?;
    ui.set(
+      "setAlwaysTrust",
+      Function::new(
+         ctx.clone(),
+         |ctx: Ctx<'js>, _options: rquickjs::function::Opt<Value<'js>>| {
+            remover(&ctx, |_| {}, None)
+         },
+      )?,
+   )?;
+   ui.set(
       "setCodeHighlightTheme",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, _config: Value<'js>| {
          remover(&ctx, |_| {}, None)

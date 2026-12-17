@@ -66,6 +66,7 @@ mod krisp;
 mod located;
 mod looks;
 pub mod mana_theme;
+mod masked_link;
 mod managed;
 mod markup;
 mod members;
@@ -579,6 +580,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("composer_attach", || composer::attach::install(&image, &ix));
+   feature("masked_link", || masked_link::install(&image, &ix));
    feature("code_highlight", || highlight::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
@@ -1511,14 +1513,6 @@ impl Platform for Desktop {
                "{why} Plugins are off for this start. Restart Discord to load them again."
             )),
          );
-      } else {
-         let ready_body = format!(
-            "Open User Settings -> Sunbird, or press {} for DevTools",
-            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
-         );
-         if phoenix_runtime::first_time("ready-notice", &ready_body) {
-            phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
-         }
       }
       std::thread::spawn(discord_version::check);
       match phoenix_ui_desktop::claim_links() {
@@ -1531,6 +1525,7 @@ impl Platform for Desktop {
       }
       // Read before an update this start installs replaces what it compares.
       let _ = managed::applied();
+      composer::buttons::sync_anonymise_plugin();
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
@@ -1548,6 +1543,7 @@ impl Platform for Desktop {
    fn plugins_changed(&self) {
       looks::follow_theme_plugins();
       backdrop::check_soon();
+      composer::buttons::sync_anonymise_plugin();
    }
 
    fn backdrop_changed(&self) {

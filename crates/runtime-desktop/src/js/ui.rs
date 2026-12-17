@@ -3947,6 +3947,32 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          })
       })?,
    )?;
+   let trust_owner = plugin.to_owned();
+   ui.set(
+      "setAlwaysTrust",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: Opt<Value<'js>>| {
+         static NEXT_TRUST_ID: AtomicU64 = AtomicU64::new(1);
+         let (mut domain, mut protocol) = (true, true);
+         if let Some(val) = raw.0 {
+            if let Some(flag) = val.as_bool() {
+               domain = flag;
+               protocol = flag;
+            } else if let Some(obj) = val.as_object() {
+               if let Ok(Some(flag)) = obj.get::<_, Option<bool>>("domain") {
+                  domain = flag;
+               }
+               if let Ok(Some(flag)) = obj.get::<_, Option<bool>>("protocol") {
+                  protocol = flag;
+               }
+            }
+         }
+         let id = NEXT_TRUST_ID.fetch_add(1, Ordering::Relaxed);
+         crate::masked_link::hold(id, trust_owner.clone(), domain, protocol);
+         Function::new(ctx.clone(), move || {
+            crate::masked_link::release(id);
+         })
+      })?,
+   )?;
    let highlight_owner = plugin.to_owned();
    ui.set(
       "setCodeHighlightTheme",

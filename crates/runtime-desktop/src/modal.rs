@@ -734,6 +734,29 @@ const SETTINGS_RECENT_MS: u64 = 500;
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
 static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
+
+/// Appends `item` to a host `Vec<AnyElement>` (`{cap, ptr, len}`, 32-byte
+/// slots) and rotates it to index 0 so it renders first inside the container.
+///
+/// # Safety
+///
+/// `vec` must point to a live host `Vec<AnyElement>` whose ownership stays with
+/// the caller. On `true`, ownership of `item` has moved into `vec`.
+pub unsafe fn prepend_any_element(vec: *mut c_void, item: &mut RawAnyElement) -> bool {
+   let Some(sym) = MODAL_SYM.get() else {
+      return false;
+   };
+   // SAFETY: caller guarantees `vec` is a live `Vec<AnyElement>`.
+   unsafe {
+      sym.vec_push_any
+         .push(vec, ptr::from_mut(item).cast::<u8>());
+      let raw = &mut *vec.cast::<RawVecAny>();
+      if raw.len > 1 && !raw.ptr.is_null() {
+         std::slice::from_raw_parts_mut(raw.ptr, raw.len).rotate_right(1);
+      }
+   }
+   true
+}
 static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
 static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
 static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
@@ -2298,11 +2321,10 @@ fn run_action(action: ModalAction, app: *mut c_void) {
       ModalAction::PageButton(cb) => page_work(move || cb()),
       ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::Thumb(_) => {},
       ModalAction::CopyCode => {
-         if let Some(code) = read_field(app, FieldSlot::Code) {
-            match phoenix_ui_desktop::copy(&code) {
-               Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
-               Err(err) => phoenix_ui_desktop::toast(&format!("Copy failed: {err}")),
-            }
+         if let Some(code) = read_field(app, FieldSlot::Code)
+            && let Err(err) = phoenix_ui_desktop::copy(&code)
+         {
+            phoenix_ui_desktop::toast(&format!("Copy failed: {err}"));
          }
       },
       ModalAction::SaveCode(plugin) => {
@@ -2357,8 +2379,8 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          std::thread::spawn(move || {
             match phoenix_runtime::install(&url) {
                Ok(installed) => {
+                  log::info!("sunbird modal: {installed}");
                   close_active();
-                  phoenix_ui_desktop::toast(&installed.to_string());
                },
                Err(err) => {
                   set_install_status(FieldStatus::Failed(err.to_string()));
@@ -2778,8 +2800,8 @@ fn save_code(plugin: &str, code: &str) {
       .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
    let err = match saved {
       Ok(()) => {
+         log::info!("sunbird modal: saved & reloaded {plugin}");
          close_active();
-         phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
          return;
       },
       Err(err) => err,

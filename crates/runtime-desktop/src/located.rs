@@ -106,6 +106,10 @@ use phoenix_sigs::{
          ManaTheme,
          SceneDraw,
       },
+      masked_link::{
+         self,
+         MaskedLinks,
+      },
       media_viewer::{
          self,
          AvatarViewer,
@@ -392,6 +396,12 @@ pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    });
 pub static ATTACH_CLICK: Locator<usize> =
    Locator::new("composer::attach_click", |ix| phoenix_sigs::locate::composer::attach_click(ix));
+pub static MINI_POPOVER_COLLECT: Locator<usize> =
+   Locator::new("composer::mini_popover_collect", |ix| {
+      phoenix_sigs::locate::composer::mini_popover_collect(ix, &GPUI.get(ix)?)
+   });
+pub static MASKED_LINKS: Locator<MaskedLinks> =
+   Locator::new("masked_link::masked_links", |ix| masked_link::masked_links(ix));
 pub static CODE_HIGHLIGHT: Locator<usize> =
    Locator::new("highlight::highlight_codeblock", |ix| {
       phoenix_sigs::locate::highlight::highlight_codeblock(ix)
@@ -508,6 +518,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &WINDOW_FRAMES,
       &AVATAR_VIEWER,
       &ATTACH_CLICK,
+      &MINI_POPOVER_COLLECT,
+      &MASKED_LINKS,
       &CODE_HIGHLIGHT,
       &FAVORITE_MEDIA,
       #[cfg(x86_desktop)]

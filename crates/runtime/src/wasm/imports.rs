@@ -1597,6 +1597,9 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       let Some(session) = session.upgrade() else {
          continue;
       };
+      if session.shared.name == "anonymise-file-names" && !crate::anonymise_attachments_enabled() {
+         continue;
+      }
       let request = endpoint::request(method_enum, path);
       let (lease, body) = body_of(Arc::new(current.clone()), true);
       let verdict = session.blocking(async |accessor, exports| {

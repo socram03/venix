@@ -482,6 +482,7 @@ pub mod buttons {
          super::input::install(image, ix);
       }
       install_tooltips(ix);
+      install_mini_popover(image, ix);
    }
 
    type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -791,13 +792,20 @@ pub mod buttons {
 
    type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
    type DivIdElemFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8) -> *mut RawDiv;
+   type MiniPopoverCollectFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 
    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
    static ORIG_ID_ELEM: OnceLock<DivIdElemFn> = OnceLock::new();
+   static ORIG_MINI_POPOVER_COLLECT: OnceLock<MiniPopoverCollectFn> = OnceLock::new();
 
    thread_local! {
       /// Whether this thread is inside the chat bar's render.
       static IN_BAR: Cell<bool> = const { Cell::new(false) };
+      /// Whether this thread is collecting `MiniPopover` action buttons.
+      static IN_MINI_POPOVER_COLLECT: Cell<bool> = const { Cell::new(false) };
+      /// Tile index observed via `tile-spoiler`/`tile-modify`/`tile-remove`
+      /// while collecting `MiniPopover` buttons for an attachment tile.
+      static SAW_TILE_ACTION: Cell<Option<usize>> = const { Cell::new(None) };
    }
 
    /// The emoji button's wrapper, which the plugin buttons join.
@@ -857,29 +865,192 @@ pub mod buttons {
       }
    }
 
+   /// Whether the `anonymise-file-names` plugin is currently enabled.
+   static ANONYMISE_PLUGIN_ON: std::sync::atomic::AtomicBool =
+      std::sync::atomic::AtomicBool::new(false);
+
+   /// Venetian-mask / incognito SVG for the attachment tile anonymise toggle.
+   const ANONYMISE_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M2 12c0-2.8 2.2-5 5-5h10c2.8 0 5 2.2 5 5 0 2.5-1.8 4.7-4.3 5-1.6.2-3.2-.5-4.2-1.8l-.7-.9a1 1 0 0 0-1.6 0l-.7.9c-1 1.3-2.6 2-4.2 1.8C3.8 16.7 2 14.5 2 12Zm5.5-1.5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm9 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"/></svg>"#;
+
+   pub fn sync_anonymise_plugin() {
+      let on = phoenix_runtime::plugins()
+         .iter()
+         .any(|plugin| plugin.name == "anonymise-file-names" && plugin.state.is_on());
+      ANONYMISE_PLUGIN_ON.store(on, Ordering::Release);
+      if on {
+         // Ensure the toggle starts enabled whenever the plugin is turned on.
+         crate::modal::force_redraw();
+      }
+   }
+
+   static ANONYMISE_TOGGLE_VTBL: RcFnVtbl = RcFnVtbl {
+      drop_in_place: noop_drop as *const c_void,
+      size:          0,
+      align:         1,
+      call_once:     anonymise_toggle_press as *const c_void,
+      call_mut:      anonymise_toggle_press as *const c_void,
+      call:          anonymise_toggle_press as *const c_void,
+      extra:         ptr::null(),
+   };
+
+   unsafe fn anonymise_toggle_press(
+      _data: *const u8,
+      _event: *mut u8,
+      phase: u8,
+      hitbox: *const c_void,
+      window: *const c_void,
+      _app: *mut u8,
+   ) {
+      let _ = panic::catch_unwind(|| {
+         if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+            let _ = phoenix_runtime::toggle_anonymise_attachments();
+            crate::modal::force_redraw();
+         }
+      });
+   }
+
+   /// Hooks `MiniPopover`'s button collector so the `anonymise-file-names`
+   /// toggle sits directly inside Discord's native attachment action pill
+   /// (`[Mask] [Spoiler] [Modify] [Remove]`).
+   fn install_mini_popover(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let addr = match crate::located::MINI_POPOVER_COLLECT.get(ix) {
+         Ok(addr) => addr,
+         Err(err) => {
+            log::warn!("composer buttons: mini popover collector missed: {err}");
+            return;
+         },
+      };
+      // SAFETY: runs from `prepare` before Discord's threads; matches
+      // `(out: *mut Vec<AnyElement>, iter: *mut _) -> out` with sret adaptation.
+      if let Some(orig) = unsafe {
+         crate::hook_sret::<MiniPopoverCollectFn>(
+            image,
+            addr,
+            mini_popover_collect_detour as *const () as usize,
+            "composer buttons: mini popover collector hook failed",
+         )
+      } {
+         let _ = ORIG_MINI_POPOVER_COLLECT.set(orig);
+         log::info!("composer buttons: hooked MiniPopover button collector @ {addr:#x}");
+      }
+   }
+
+   const fn is_tile_action_id(bytes: &[u8]) -> bool {
+      matches!(bytes, b"tile-spoiler" | b"tile-modify" | b"tile-remove")
+   }
+
+   /// Builds a native transparent `32x32` icon button matching the other
+   /// `MiniPopover` actions (`[Spoiler]`, `[Modify]`, `[Remove]`).
+   fn build_anonymise_tile_button(tile_index: usize) -> Option<RawAnyElement> {
+      const ALIGN_CENTER: u8 = 4;
+      let enabled = phoenix_runtime::anonymise_attachments_enabled();
+      let pal = crate::mana_theme::sunbird_palette();
+      let color = if enabled {
+         crate::mana_theme::color_to_hsla(pal.accent, None)
+      } else {
+         crate::mana_theme::color_to_hsla(pal.icon, None)
+      };
+      let mut cell = h_row(0.0, false)?;
+      style_div(&mut cell, |s| {
+         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.set(s.at.justify_content, ALIGN_CENTER);
+         s.length(s.at.size[0], gpui_px(32.0));
+         s.length(s.at.size[1], gpui_px(32.0));
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+         if enabled {
+            s.solid_background(crate::mana_theme::color_to_hsla(pal.accent, Some(0.15)));
+         }
+      });
+      if let Some(mut icon) = crate::icons::register(ANONYMISE_ICON_SVG)
+         .and_then(|path| svg_any(path, gpui_px(20.0), color))
+      {
+         push_any(&mut cell, &mut icon);
+      } else if let Some(mut text) = str_to_any(if enabled { "A*" } else { "A" }) {
+         push_any(&mut cell, &mut text);
+      }
+      modal::listen_mouse_down(&mut cell, ptr::dangling_mut::<u8>(), &ANONYMISE_TOGGLE_VTBL);
+      let label = if enabled {
+         "Anonymise Filename: On"
+      } else {
+         "Anonymise Filename: Off"
+      };
+      let tip_id = format!("sunbird-tile-anon-{tile_index}");
+      if let Some(found) = CLICKABLE.get() {
+         Some(tooltipped(cell, &tip_id, label, found))
+      } else {
+         gpui::div_any(cell)
+      }
+   }
+
+   unsafe extern "C" fn mini_popover_collect_detour(out: *mut u8, iter: *mut u8) -> *mut u8 {
+      let orig = *ORIG_MINI_POPOVER_COLLECT
+         .get()
+         .expect("the detour only runs once ORIG_MINI_POPOVER_COLLECT is set");
+      let prev_in = IN_MINI_POPOVER_COLLECT.replace(true);
+      let prev_tile = SAW_TILE_ACTION.replace(None);
+      // SAFETY: forwards `MiniPopover` collector's exact sret arguments.
+      let ret = unsafe { orig(out, iter) };
+      let tile = SAW_TILE_ACTION.replace(prev_tile);
+      IN_MINI_POPOVER_COLLECT.set(prev_in);
+      if !ret.is_null()
+         && ANONYMISE_PLUGIN_ON.load(Ordering::Acquire)
+         && let Some(tile_index) = tile
+      {
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(mut elem) = build_anonymise_tile_button(tile_index) {
+               // SAFETY: `ret` holds the live `Vec<AnyElement>` just returned by `orig`.
+               let _ = unsafe { crate::modal::prepend_any_element(ret.cast::<c_void>(), &mut elem) };
+            }
+         }));
+      }
+      ret
+   }
+
    unsafe extern "C" fn id_elem_detour(
       out: *mut RawDiv,
       div: *mut RawDiv,
       elem_id: *const u8,
    ) -> *mut RawDiv {
       const ELEMENT_ID_NAME: u8 = 2;
+      const ELEMENT_ID_NAMED_INTEGER: u8 = 5;
       let orig = *ORIG_ID_ELEM
          .get()
          .expect("the detour only runs once ORIG_ID_ELEM is set");
       // Read the ElementId name before `orig` moves or drops `elem_id`.
-      let is_attach = if elem_id.is_null() {
-         false
+      let (is_attach, tile_action) = if elem_id.is_null() {
+         (false, None)
       } else {
          // SAFETY: `elem_id` is a live `gpui::ElementId` passed by value/ref;
-         // variant 2 (`ElementId::Name`) stores its `SharedString` at offset 8.
+         // variant 2 (`ElementId::Name`) stores its `SharedString` at offset 8;
+         // variant 5 (`ElementId::NamedInteger`) stores its index at offset 8
+         // and its `SharedString` at offset 16.
          unsafe {
-            elem_id.read() == ELEMENT_ID_NAME
-               && crate::gpui::SharedString::text_at(elem_id.add(8)).is_some_and(|(ptr, len)| {
-                  let bytes = std::slice::from_raw_parts(ptr, len);
-                  bytes == b"ta-attach" || bytes == b"attach"
-               })
+            let tag = elem_id.read();
+            if tag == ELEMENT_ID_NAME {
+               let name = crate::gpui::SharedString::text_at(elem_id.add(8))
+                  .map(|(ptr, len)| std::slice::from_raw_parts(ptr, len));
+               let attach = matches!(name, Some(b"ta-attach" | b"attach"));
+               let tile = name.is_some_and(is_tile_action_id).then_some(0usize);
+               (attach, tile)
+            } else if tag == ELEMENT_ID_NAMED_INTEGER {
+               let tile = crate::gpui::SharedString::text_at(elem_id.add(16))
+                  .and_then(|(ptr, len)| {
+                     let bytes = std::slice::from_raw_parts(ptr, len);
+                     is_tile_action_id(bytes)
+                        .then(|| elem_id.add(8).cast::<usize>().read_unaligned())
+                  });
+               (false, tile)
+            } else {
+               (false, None)
+            }
          }
       };
+      if IN_MINI_POPOVER_COLLECT.get()
+         && let Some(tile_index) = tile_action
+      {
+         SAW_TILE_ACTION.set(Some(tile_index));
+      }
       // SAFETY: forwards `Div::id<ElementId>`'s own arguments.
       let out = unsafe { orig(out, div, elem_id) };
       if is_attach && !out.is_null() {
@@ -929,6 +1100,9 @@ pub mod buttons {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| {
             super::attach::attach_right_click(unsafe { &mut *out });
          }));
+      }
+      if IN_MINI_POPOVER_COLLECT.get() && is_tile_action_id(id) {
+         SAW_TILE_ACTION.set(Some(0));
       }
       if in_bar && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));

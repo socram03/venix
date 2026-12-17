@@ -305,4 +305,5 @@ fn unload_venix(name: &str) {
    crate::badges::unload_media_quality(name);
    crate::composer::attach::unload(name);
    crate::highlight::unload(name);
+   crate::masked_link::unload(name);
 }

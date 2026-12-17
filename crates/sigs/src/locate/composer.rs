@@ -441,3 +441,45 @@ fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Fo
       .map(|index| steps[index].at)
       .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }
+
+/// Locates the `Vec<AnyElement>` button collector called by `MiniPopover::render`
+/// (`mini_popover.rs`) right before building the pill `Div`.
+///
+/// Both macOS arm64 and Windows x86-64 emit a non-inlined single-caller
+/// collector (`(out: *mut Vec<AnyElement>, iter: *mut _) -> out`) directly
+/// preceding the `div_new` call inside `MiniPopover::render`.
+pub fn mini_popover_collect(
+   ix: &Index<'_>,
+   gpui: &crate::locate::gpui::Gpui,
+) -> Found<usize> {
+   const MIN_COLLECT_SIZE: usize = 128;
+   let render = ix
+      .source("mini_popover.rs")
+      .filter(|func| {
+         func.calls_at()
+            .into_iter()
+            .any(|(_, callee)| callee == gpui.div_flex)
+      })
+      .one("MiniPopover::render")?;
+
+   let mut collector = None;
+   for (_, callee) in render.calls_at() {
+      if callee == gpui.div_new {
+         break;
+      }
+      if let Ok(func) = ix.func(callee)
+         && func.size() >= MIN_COLLECT_SIZE
+         && func.callers().len() == 1
+      {
+         collector = Some(callee);
+      }
+   }
+   let found = collector.ok_or_else(|| {
+      format!(
+         "MiniPopover::render @ {:#x} has no button collector before div_new",
+         render.start
+      )
+   })?;
+   crate::locate::hookable(ix, found)?;
+   Ok(found)
+}

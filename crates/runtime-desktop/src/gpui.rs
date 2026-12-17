@@ -10,7 +10,10 @@
 
 use std::{
    cell::Cell,
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
@@ -22,6 +25,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+   },
+   time::{
+      Duration,
+      Instant,
    },
 };
 
@@ -640,6 +647,107 @@ impl Default for UiState {
 
 static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
 
+/// Per-card install progress in the Plugin Catalog so clicking Install or
+/// Reinstall gives immediate button and toast feedback.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallProgress {
+   Installing,
+   Done(Instant),
+   Failed(Instant),
+}
+
+const INSTALL_FEEDBACK_HOLD: Duration = Duration::from_secs(3);
+
+static INSTALL_PROGRESS: LazyLock<Mutex<HashMap<String, InstallProgress>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn install_key(repo: Option<&str>, name: &str) -> String {
+   format!("{}\0{name}", repo.unwrap_or(""))
+}
+
+fn install_progress(repo: Option<&str>, name: &str) -> Option<InstallProgress> {
+   let key = install_key(repo, name);
+   let now = Instant::now();
+   let mut map = INSTALL_PROGRESS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   let state = *map.get(&key)?;
+   match state {
+      InstallProgress::Installing => Some(state),
+      InstallProgress::Done(at) | InstallProgress::Failed(at)
+         if now.saturating_duration_since(at) < INSTALL_FEEDBACK_HOLD =>
+      {
+         Some(state)
+      },
+      InstallProgress::Done(_) | InstallProgress::Failed(_) => {
+         map.remove(&key);
+         None
+      },
+   }
+}
+
+fn begin_install(repo: Option<&str>, name: &str) -> bool {
+   let key = install_key(repo, name);
+   let mut map = INSTALL_PROGRESS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   if matches!(map.get(&key), Some(InstallProgress::Installing)) {
+      return false;
+   }
+   map.insert(key, InstallProgress::Installing);
+   drop(map);
+   crate::settings::refresh();
+   true
+}
+
+fn finish_install(repo: Option<&str>, name: &str, ok: bool) {
+   let key = install_key(repo, name);
+   let now = Instant::now();
+   let next = if ok {
+      InstallProgress::Done(now)
+   } else {
+      InstallProgress::Failed(now)
+   };
+   INSTALL_PROGRESS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(key.clone(), next);
+   crate::settings::refresh();
+   std::thread::spawn(move || {
+      std::thread::sleep(INSTALL_FEEDBACK_HOLD);
+      let removed = {
+         let mut map = INSTALL_PROGRESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+         if map.get(&key) == Some(&next) {
+            map.remove(&key);
+            true
+         } else {
+            false
+         }
+      };
+      if removed {
+         crate::settings::refresh();
+      }
+   });
+}
+
+fn show_install_error_toast(title: &str) {
+   let shown = crate::notices::show(crate::notices::Notice {
+      source:    "Sunbird".to_owned(),
+      title:     title.to_owned(),
+      body:      None,
+      accent:    Some(0xFFED_4245),
+      duration:  Some(crate::notices::TOAST_DURATION),
+      pressable: false,
+      picture:   None,
+      actions:   Vec::new(),
+   });
+   if shown.is_none() {
+      phoenix_ui_desktop::toast(title);
+   }
+}
+
 /// Turns every plugin this platform can run on or off.
 fn set_all_plugins(on: bool) {
    for plugin in phoenix_runtime::plugins() {
@@ -933,7 +1041,6 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                match phoenix_runtime::install_file(&file_name, bytes) {
                   Ok(installed) => {
                      log::info!("sunbird settings: {installed} from {file_name}");
-                     phoenix_ui_desktop::toast(&installed.to_string());
                      crate::settings::refresh();
                   },
                   Err(err) => {
@@ -959,10 +1066,15 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
-         Action::InstallCatalog(name) => {
-            std::thread::spawn(move || announce_install(&name, update::install_listed(&name)));
+         Action::InstallCatalog(name) if begin_install(None, &name) => {
+            std::thread::spawn(move || {
+               let result = update::install_listed(&name);
+               let ok = result.is_ok();
+               announce_install(&name, result);
+               finish_install(None, &name, ok);
+            });
          },
-         Action::InstallFromRepo(repo, name) => {
+         Action::InstallFromRepo(repo, name) if begin_install(Some(&repo), &name) => {
             std::thread::spawn(move || install_from_repo(&repo, &name));
          },
          _ => {},
@@ -1016,7 +1128,8 @@ fn confirm_repository(text: String) {
                   match phoenix_runtime::repos::add(&text) {
                      Ok(url) => {
                         let label = phoenix_runtime::repos::label(&url);
-                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+                        log::info!("sunbird settings: added repository {label}");
+                        crate::settings::refresh();
                      },
                      Err(err) => {
                         log::warn!("sunbird settings: add repository: {err}");
@@ -1035,13 +1148,19 @@ fn confirm_repository(text: String) {
 /// Installs plugin `name` as repository `repo` last listed it.
 fn install_from_repo(repo: &str, name: &str) {
    let Some(item) = phoenix_runtime::repos::find(repo, name) else {
-      phoenix_ui_desktop::toast(&format!("{name} is no longer in that repository"));
+      let msg = format!("{name} is no longer in that repository");
+      show_install_error_toast(&msg);
+      finish_install(Some(repo), name, false);
       return;
    };
-   announce_install(name, update::install_item(&item));
+   let result = update::install_item(&item);
+   let ok = result.is_ok();
+   announce_install(name, result);
+   finish_install(Some(repo), name, ok);
 }
 
-/// Logs and toasts how a catalog install of `name` went.
+/// Logs how a catalog install of `name` went and toasts only on failure (the
+/// card button already transitions through Installing -> Installed).
 fn announce_install(
    name: &str,
    result: Result<phoenix_runtime::installer::Installed, phoenix_runtime::Error>,
@@ -1049,11 +1168,11 @@ fn announce_install(
    match result {
       Ok(installed) => {
          log::info!("sunbird settings: {installed}");
-         phoenix_ui_desktop::toast(&installed.to_string());
       },
       Err(err) => {
+         let msg = format!("Install failed: {err}");
          log::warn!("sunbird settings: install {name}: {err}");
-         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+         show_install_error_toast(&msg);
       },
    }
 }

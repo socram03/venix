@@ -217,6 +217,7 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 /// Phoenix's Staff Settings page reads `(user.flags | flag_override) & 1`, and
 /// the platforms set that bit while this is on.
 static STAFF: AtomicBool = AtomicBool::new(false);
+static ANONYMISE_ATTACHMENTS: AtomicBool = AtomicBool::new(true);
 
 /// Keeps every plugin off for this start without saving that over the user's
 /// choices. Set by the platform before [`start`].
@@ -796,6 +797,23 @@ pub fn plugins() -> Vec<PluginInfo> {
       plugins.sort_by(|left, right| left.name.cmp(&right.name));
    }
    plugins
+}
+
+/// Whether the attachment tile toggle for `anonymise-file-names` is currently on.
+#[must_use]
+pub fn anonymise_attachments_enabled() -> bool {
+   ANONYMISE_ATTACHMENTS.load(Ordering::Acquire)
+}
+
+/// Toggles the attachment tile anonymiser switch and returns the new state.
+pub fn toggle_anonymise_attachments() -> bool {
+   let was = ANONYMISE_ATTACHMENTS.fetch_xor(true, Ordering::AcqRel);
+   !was
+}
+
+/// Sets the attachment tile anonymiser switch directly.
+pub fn set_anonymise_attachments(enabled: bool) {
+   ANONYMISE_ATTACHMENTS.store(enabled, Ordering::Release);
 }
 
 /// Whether the staff unlock is on.

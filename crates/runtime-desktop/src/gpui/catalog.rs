@@ -23,10 +23,12 @@ use super::{
    Builder,
    CatalogGroup,
    DesktopCompat,
+   InstallProgress,
    Installed,
    RawDiv,
    SWITCH_FN_VTBL,
    UiState,
+   install_progress,
    matches_query,
    register_action,
 };
@@ -207,15 +209,19 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
 /// a button that removes it.
 fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
    let mut card = b.card(10.0, 14.0, 8.0, 0.22);
-   card = b.push_div(
-      card,
-      b.text_block(
-         "Plugin Repositories",
-         "Sunbird does not review plugins from these. Install only from people you trust.",
-      ),
-   );
+   let only_first_party = added.iter().all(|repo| repos::is_first_party(&repo.url));
+   let subtitle = if only_first_party {
+      "Configured plugin repositories for this build."
+   } else {
+      "Sunbird does not review third-party repositories. Install only from people you trust."
+   };
+   card = b.push_div(card, b.text_block("Plugin Repositories", subtitle));
    for (index, repo) in added.iter().enumerate() {
-      let label = repo.label();
+      let label = if repos::is_first_party(&repo.url) {
+         format!("Venix ({})", repo.label())
+      } else {
+         repo.label()
+      };
       let (status, color) = match &repo.state {
          Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), b.theme.muted),
          Fetch::Loaded(items) => {
@@ -271,16 +277,20 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
    }
 
    let compat = b.compat_badge(DesktopCompat::of(&item.name, &item.platform));
-   let unofficial = item.repo.as_deref().map(|repo| {
-      let label = format!("Unofficial repository: {}", repos::label(repo));
-      let chip = b.chip(&label, b.theme.danger, 0.16);
-      // Without the styled line, the description carries the warning.
-      if chip.is_none() {
-         desc = format!("{label} · {desc}");
+   let source_chip = item.repo.as_deref().map(|repo| {
+      if repos::is_first_party(repo) {
+         b.chip("Venix", b.theme.accent, 0.16)
+      } else {
+         let label = format!("Unofficial repository: {}", repos::label(repo));
+         let chip = b.chip(&label, b.theme.danger, 0.16);
+         // Without the styled line, the description carries the warning.
+         if chip.is_none() {
+            desc = format!("{label} · {desc}");
+         }
+         chip
       }
-      chip
    });
-   let badge = match (compat, unofficial.flatten()) {
+   let badge = match (compat, source_chip.flatten()) {
       (Some(compat), Some(chip)) => {
          let mut row = b.h_row(6.0, false);
          row = b.push_div(row, chip);
@@ -290,10 +300,13 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
    };
    let text = super::plugins::card_text(b, &item.name, &desc, badge);
 
-   let variant = if installed {
-      BtnVariant::Secondary
-   } else {
-      BtnVariant::Primary
+   let progress = install_progress(item.repo.as_deref(), &item.name);
+   let (button_label, variant) = match progress {
+      Some(InstallProgress::Installing) => ("Installing...", BtnVariant::Secondary),
+      Some(InstallProgress::Done(_)) => ("Installed", BtnVariant::Secondary),
+      Some(InstallProgress::Failed(_)) => ("Failed", BtnVariant::Critical),
+      None if installed => ("Reinstall", BtnVariant::Secondary),
+      None => ("Install", BtnVariant::Primary),
    };
    // Nothing this platform cannot run offers an install.
    let mut controls = b.h_row(8.0, false);
@@ -301,7 +314,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
       controls = b.push_button(
          controls,
          &format!("sunbird-cat-{}", item.name),
-         if installed { "Reinstall" } else { "Install" },
+         button_label,
          variant,
          BtnSize::Small,
          item.repo.as_ref().map_or_else(

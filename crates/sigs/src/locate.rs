@@ -135,6 +135,8 @@ pub mod gpui_layout;
 #[cfg(desktop_locators)]
 pub mod mana_theme;
 #[cfg(desktop_locators)]
+pub mod masked_link;
+#[cfg(desktop_locators)]
 mod metallib;
 #[cfg(desktop_locators)]
 pub mod select;
@@ -672,6 +674,21 @@ pub const LOCATORS: &[Locator] = &[
       name:     "composer attach click",
       families: DESKTOP,
       run:      |ix| composer::attach_click(ix).map(|at| format!("{at:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "mini popover buttons",
+      families: DESKTOP,
+      run:      |ix| {
+         let gpui = gpui::gpui(ix)?;
+         composer::mini_popover_collect(ix, &gpui).map(|at| format!("{at:#x}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "masked links",
+      families: DESKTOP,
+      run:      |ix| masked_link::masked_links(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
