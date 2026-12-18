@@ -85,6 +85,21 @@ pub fn fill(svg: &str) -> Option<u32> {
       .map(|rgb| 0xFF00_0000 | rgb)
 }
 
+/// Validates and interns a built-in Discord SVG asset path (`icons/<Name>.svg`)
+/// so plugins can reuse Discord's own vector icons natively.
+pub fn builtin(asset: &str) -> Option<&'static str> {
+   let stem = asset.strip_prefix("icons/")?.strip_suffix(".svg")?;
+   if stem.is_empty()
+      || stem.len() > 64
+      || !stem
+         .bytes()
+         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+   {
+      return None;
+   }
+   ready().then(|| gpui::intern_str(asset))
+}
+
 /// The asset path GPUI's `svg()` draws `icon` from: a plugin's SVG source
 /// filed by [`register`], or one of Discord's own `icons/<Name>.svg` Mana
 /// icons. URL icons have none.

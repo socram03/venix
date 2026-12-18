@@ -214,6 +214,11 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       color: glyph.color,
       uri: None,
       radius: 0,
+      size: None,
+      id: None,
+      tooltip: None,
+      rich_tooltip: None,
+      voice_join: None,
    })
 }
 

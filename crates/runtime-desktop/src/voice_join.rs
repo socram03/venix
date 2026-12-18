@@ -7,12 +7,18 @@
 use std::{
    cell::Cell,
    sync::{
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicBool,
          AtomicUsize,
          Ordering,
       },
+   },
+   time::{
+      Duration,
+      Instant,
    },
 };
 
@@ -34,6 +40,14 @@ static SCOPED: AtomicBool = AtomicBool::new(false);
 static CHANNEL_ARG: AtomicUsize = AtomicUsize::new(1);
 static ORIG_JOINS: [OnceLock<JoinFn>; MAX_SLOTS] = [const { OnceLock::new() }; MAX_SLOTS];
 static ORIG_SIDEBAR: OnceLock<JoinFn> = OnceLock::new();
+/// Double-click arming window for interactive voice indicators when
+/// `double-click-voice-channel` is active.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+/// Short bypass window after a confirmed double-click on a voice indicator so
+/// `double-click-voice-channel` does not reject the resulting navigation join.
+const ALLOW_ONCE_WINDOW: Duration = Duration::from_secs(2);
+static LAST_INDICATOR_CLICK: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+static ALLOW_ONCE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 
 thread_local! {
    /// Nesting depth inside the sidebar voice-channel selection handler on the
@@ -129,11 +143,85 @@ pub fn set_wasm_active(active: bool) {
    WASM_ACTIVE.store(active, Ordering::Release);
 }
 
+/// Whether a voice-join confirmation plugin (e.g. `double-click-voice-channel`)
+/// is currently active.
+pub fn wasm_active() -> bool {
+   WASM_ACTIVE.load(Ordering::Acquire)
+}
+
+fn should_join_indicator(
+   channel_id: u64,
+   now: Instant,
+   require_double_click: bool,
+   last: &mut Option<(u64, Instant)>,
+) -> bool {
+   if !require_double_click {
+      *last = None;
+      return true;
+   }
+   if let Some((prev_channel, at)) = *last
+      && prev_channel == channel_id
+      && now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
+   {
+      *last = None;
+      return true;
+   }
+   *last = Some((channel_id, now));
+   false
+}
+
+fn consume_allow_once(channel_id: u64, now: Instant) -> bool {
+   let mut guard = ALLOW_ONCE.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((allowed_channel, until)) = *guard {
+      if now <= until && allowed_channel == channel_id {
+         *guard = None;
+         return true;
+      }
+      if now > until {
+         *guard = None;
+      }
+   }
+   false
+}
+
+/// Handles a left-click on a voice-indicator icon: joins immediately on single
+/// click, or requires a double-click within 500ms when
+/// `double-click-voice-channel` is enabled.
+pub fn join_from_indicator(guild_id: Option<u64>, channel_id: u64) {
+   let now = Instant::now();
+   let require_double = wasm_active();
+   let confirmed = {
+      let mut last = LAST_INDICATOR_CLICK
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      should_join_indicator(channel_id, now, require_double, &mut last)
+   };
+   if !confirmed {
+      return;
+   }
+   if require_double {
+      *ALLOW_ONCE.lock().unwrap_or_else(PoisonError::into_inner) =
+         Some((channel_id, now + ALLOW_ONCE_WINDOW));
+   }
+   let url = guild_id.map_or_else(
+      || format!("discord://-/channels/@me/{channel_id}"),
+      |guild| format!("discord://-/channels/{guild}/{channel_id}"),
+   );
+   std::thread::spawn(move || {
+      if let Err(err) = phoenix_ui_desktop::open_url(&url) {
+         log::warn!("voice join: failed to open {url}: {err}");
+      }
+   });
+}
+
 const fn should_ask(wasm_active: bool, scoped: bool, sidebar_depth: usize) -> bool {
    wasm_active && (!scoped || sidebar_depth > 0)
 }
 
 fn allow(channel_id: u64) -> bool {
+   if consume_allow_once(channel_id, Instant::now()) {
+      return true;
+   }
    if !should_ask(
       WASM_ACTIVE.load(Ordering::Acquire),
       SCOPED.load(Ordering::Acquire),
@@ -210,5 +298,38 @@ mod tests {
          assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 1);
       }
       assert_eq!(SIDEBAR_DEPTH.with(Cell::get), 0);
+   }
+
+   #[test]
+   fn indicator_respects_double_click_requirement() {
+      let base = Instant::now();
+      let mut last = None;
+      assert!(should_join_indicator(100, base, false, &mut last));
+
+      assert!(!should_join_indicator(100, base, true, &mut last));
+      assert!(!should_join_indicator(
+         200,
+         base + Duration::from_millis(100),
+         true,
+         &mut last
+      ));
+      assert!(should_join_indicator(
+         200,
+         base + Duration::from_millis(300),
+         true,
+         &mut last
+      ));
+      assert!(!should_join_indicator(
+         200,
+         base + Duration::from_millis(350),
+         true,
+         &mut last
+      ));
+      assert!(!should_join_indicator(
+         200,
+         base + Duration::from_millis(950),
+         true,
+         &mut last
+      ));
    }
 }

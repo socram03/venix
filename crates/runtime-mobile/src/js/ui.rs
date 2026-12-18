@@ -511,6 +511,10 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?,
    )?;
    ui.set(
+      "isDoubleClickVoiceEnabled",
+      Function::new(ctx.clone(), || false)?,
+   )?;
+   ui.set(
       "setAlwaysTrust",
       Function::new(
          ctx.clone(),

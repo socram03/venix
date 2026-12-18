@@ -2423,17 +2423,29 @@ pub struct Piece {
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
 /// per frame shown `frame_ms` apart (one for a still icon), in `color`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Icon {
-   pub frames:   Arc<[&'static str]>,
-   pub frame_ms: u32,
-   pub color:    Option<u32>,
+   pub frames:     Arc<[&'static str]>,
+   pub frame_ms:   u32,
+   pub color:      Option<u32>,
    /// An image the plugin may load, drawn as it is in place of the frames
    /// where [`inline_row`] can draw images.
-   pub uri:      Option<Arc<str>>,
+   pub uri:        Option<Arc<str>>,
    /// The image's corner radius in pixels, at most half its size, which
    /// draws it round.
-   pub radius:   u8,
+   pub radius:     u8,
+   /// Explicit icon size in px at 100% zoom, overriding the row's default.
+   pub size:       Option<u8>,
+   /// Stable per-instance key (e.g. user id) so Mana tooltips preserve hover
+   /// state across frames without colliding across sibling rows.
+   pub id:         Option<Arc<str>>,
+   /// Optional Mana `Clickable` hover tooltip text.
+   pub tooltip:      Option<Arc<str>>,
+   /// Optional rich GPUI hover tooltip rendered inside Mana's native tooltip
+   /// bubble (e.g., heading + channel + speaker icon + circular user avatars).
+   pub rich_tooltip: Option<Arc<crate::tooltip::RichTooltip>>,
+   /// Optional Discord voice channel `(guild_id, channel_id)` to join on click.
+   pub voice_join:   Option<(Option<u64>, u64)>,
 }
 
 impl Icon {
@@ -2443,6 +2455,244 @@ impl Icon {
       let len = self.frames.len() as u64;
       usize::try_from(at % len.max(1)).map_or(self.frames[0], |idx| self.frames[idx])
    }
+
+   /// Whether this icon carries interactive tooltip, click-to-join, or custom
+   /// badge styling requiring a GPUI element instead of a bare SVG leaf.
+   pub const fn is_interactive(&self) -> bool {
+      self.tooltip.is_some()
+         || self.rich_tooltip.is_some()
+         || self.voice_join.is_some()
+         || self.size.is_some()
+   }
+}
+
+const MAX_VOICE_TARGETS: usize = 512;
+
+type VoiceTargetMap = HashMap<u64, (Option<u64>, u64)>;
+
+static VOICE_TARGETS: LazyLock<Mutex<VoiceTargetMap>> = LazyLock::new(Mutex::default);
+static VOICE_ICON_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(voice_icon_press as *const c_void);
+
+fn stable_badge_slot(icon: &Icon) -> u8 {
+   use std::hash::{
+      DefaultHasher,
+      Hash,
+      Hasher,
+   };
+   let mut hasher = DefaultHasher::new();
+   icon.id.hash(&mut hasher);
+   icon.voice_join.hash(&mut hasher);
+   icon.tooltip.hash(&mut hasher);
+   icon.rich_tooltip.hash(&mut hasher);
+   (hasher.finish() & 0xFF) as u8
+}
+
+fn register_voice_target(guild: Option<u64>, channel: u64) -> u64 {
+   use std::hash::{
+      DefaultHasher,
+      Hash,
+      Hasher,
+   };
+   let mut hasher = DefaultHasher::new();
+   guild.hash(&mut hasher);
+   channel.hash(&mut hasher);
+   let key = hasher.finish() | 1;
+   let mut map = VOICE_TARGETS.lock().unwrap_or_else(PoisonError::into_inner);
+   if map.len() >= MAX_VOICE_TARGETS && !map.contains_key(&key) {
+      map.clear();
+   }
+   map.insert(key, (guild, channel));
+   key
+}
+
+unsafe fn voice_icon_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         // SAFETY: GPUI passes the live `&mut App` to mouse-down listeners.
+         let _ = unsafe { crate::modal::stop_propagation(app) };
+         let key = data.addr() as u64;
+         let target = VOICE_TARGETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied();
+         if let Some((guild, channel)) = target {
+            crate::voice_join::join_from_indicator(guild, channel);
+         }
+      }
+   });
+}
+
+/// Builds a native GPUI interactive badge element for `icon`, with optional
+/// subtle tinted pill, Mana hover tooltip, and voice-channel click handler.
+pub fn build_interactive_icon(icon: &Icon, default_px: f32) -> Option<RawAnyElement> {
+   const ALIGN_CENTER: u8 = 4;
+   let sym = SYMBOLS.get()?;
+   let svg = SVG.get()?;
+   let b = Builder::new(sym);
+   let px = icon.size.map_or(default_px, f32::from);
+   let icon_size = zoomed(px);
+   let box_size = zoomed(px + 4.0);
+   let hsla = icon.color.map_or_else(
+      || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
+      argb_to_hsla,
+   );
+   let mut cell = b.h_row_gap(gpui_px(0.0), false);
+   b.style_div(&mut cell, |s| {
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, ALIGN_CENTER);
+      s.length(s.at.size[0], box_size);
+      s.length(s.at.size[1], box_size);
+      s.lengths(&s.at.corner_radii, zoomed(4.0));
+      if icon.voice_join.is_some() {
+         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      }
+   });
+   if icon.frames.len() > 1 {
+      DREW_ANIMATED.set(true);
+   }
+   let mut glyph = svg_icon(&b, svg, icon.path(), icon_size, hsla);
+   b.push_any(&mut cell, &mut glyph);
+   if let Some((guild, channel)) = icon.voice_join {
+      let key = register_voice_target(guild, channel);
+      let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
+      crate::modal::listen_mouse_down(&mut cell, data, &VOICE_ICON_PRESS_VTBL);
+   }
+   if let Some(rich) = icon.rich_tooltip.as_deref()
+      && crate::tooltip::active()
+   {
+      let slot = stable_badge_slot(icon);
+      let tip_id = format!("sunbird-badge-{slot:02x}");
+      let fallback = icon.tooltip.as_deref().unwrap_or_else(|| rich.title.as_ref());
+      let encoded = crate::tooltip::register(rich, fallback);
+      return crate::composer::buttons::with_tooltip(cell, &tip_id, &encoded);
+   }
+   if let Some(tip) = icon.tooltip.as_deref() {
+      let slot = stable_badge_slot(icon);
+      let tip_id = format!("sunbird-badge-{slot:02x}");
+      return crate::composer::buttons::with_tooltip(cell, &tip_id, tip);
+   }
+   div_any(cell)
+}
+
+/// Builds a native empty `Div` as `AnyElement` (safe fallback for sret slots).
+pub fn empty_any_element() -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   div_any(Builder::new(sym).raw_div())
+}
+
+/// Builds the GPUI body for a [`crate::tooltip::RichTooltip`] drawn inside
+/// Discord's native Mana tooltip bubble (Vencord `VoiceChannelTooltip` layout:
+/// bold heading, channel line, and speaker icon + circular 18px user avatars).
+pub fn build_rich_tooltip(spec: &crate::tooltip::RichTooltip) -> Option<RawAnyElement> {
+   const ALIGN_CENTER: u8 = 4;
+   const MEDIUM: f32 = 500.0;
+   const SEMIBOLD: f32 = 600.0;
+
+   let sym = SYMBOLS.get()?;
+   let b = Builder::new(sym);
+   let pal = crate::mana_theme::sunbird_palette();
+   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
+   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   let icon_color = crate::mana_theme::color_to_hsla(pal.icon, None);
+   let pill_bg = crate::mana_theme::color_to_hsla(pal.bg_surface, None);
+
+   let mut root = b.v_stack(4.0);
+   if !spec.title.is_empty()
+      && let Some(title) = b.text_line_sized(
+         &spec.title,
+         text_color,
+         zoomed(13.0),
+         zoomed(17.0),
+         Some(SEMIBOLD),
+      )
+   {
+      root = b.push_div(root, title);
+   }
+
+   if spec.subtitle.is_some() || spec.context.is_some() {
+      let mut sub_row = b.h_row_gap(zoomed(4.0), false);
+      b.style_div(&mut sub_row, |s| s.set(s.at.align_items, ALIGN_CENTER));
+      if let Some(sub) = spec.subtitle.as_deref()
+         && !sub.is_empty()
+         && let Some(el) = b.text_line_sized(sub, text_color, zoomed(13.0), zoomed(17.0), Some(SEMIBOLD))
+      {
+         sub_row = b.push_div(sub_row, el);
+      }
+      if let Some(ctx) = spec.context.as_deref()
+         && !ctx.is_empty()
+      {
+         let text = if spec.subtitle.is_some() {
+            format!("· {ctx}")
+         } else {
+            ctx.to_owned()
+         };
+         if let Some(el) = b.text_line_sized(&text, muted_color, zoomed(12.0), zoomed(16.0), Some(MEDIUM)) {
+            sub_row = b.push_div(sub_row, el);
+         }
+      }
+      root = b.push_div(root, sub_row);
+   }
+
+   if spec.icon_asset.is_some() || !spec.avatars.is_empty() || spec.extra_count > 0 {
+      let mut users_row = b.h_row_gap(zoomed(6.0), false);
+      b.style_div(&mut users_row, |s| {
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.length(s.at.margin[0], zoomed(2.0));
+      });
+      if let Some(asset) = spec.icon_asset
+         && let Some(svg) = SVG.get()
+      {
+         let mut glyph = svg_icon(&b, svg, asset, zoomed(18.0), icon_color);
+         b.push_any(&mut users_row, &mut glyph);
+      }
+      if !spec.avatars.is_empty() || spec.extra_count > 0 {
+         let mut avatars = b.h_row_gap(zoomed(3.0), false);
+         b.style_div(&mut avatars, |s| s.set(s.at.align_items, ALIGN_CENTER));
+         let ava_px = zoomed(18.0);
+         let ava_rad = zoomed(9.0);
+         for uri in spec.avatars.iter().take(13) {
+            if let Some(mut img) = image_sized(uri, ava_px, ava_px, ava_rad) {
+               b.push_any(&mut avatars, &mut img);
+            }
+         }
+         if spec.extra_count > 0 {
+            let mut pill = b.h_row_gap(gpui_px(0.0), false);
+            b.style_div(&mut pill, |s| {
+               s.set(s.at.align_items, ALIGN_CENTER);
+               s.set(s.at.justify_content, ALIGN_CENTER);
+               s.length(s.at.size[1], ava_px);
+               s.length(s.at.min_size[0], ava_px);
+               s.length(s.at.padding[1], zoomed(5.0));
+               s.length(s.at.padding[3], zoomed(5.0));
+               s.lengths(&s.at.corner_radii, ava_rad);
+               s.solid_background(pill_bg);
+            });
+            let label = format!("+{}", spec.extra_count);
+            if let Some(el) = b.text_line_sized(
+               &label,
+               muted_color,
+               zoomed(11.0),
+               zoomed(14.0),
+               Some(SEMIBOLD),
+            ) {
+               pill = b.push_div(pill, el);
+            }
+            avatars = b.push_div(avatars, pill);
+         }
+         users_row = b.push_div(users_row, avatars);
+      }
+      root = b.push_div(root, users_row);
+   }
+
+   div_any(root)
 }
 
 /// GPUI's `Svg` builders and layout, resolved by [`locate_svg`].
@@ -2860,6 +3110,12 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut icons = b.h_row_gap(zoomed(2.0), false);
          for icon in &piece.icons {
+            if icon.is_interactive()
+               && let Some(mut element) = build_interactive_icon(icon, size)
+            {
+               b.push_any(&mut icons, &mut element);
+               continue;
+            }
             let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
             let image = icon
                .uri

@@ -1479,10 +1479,26 @@ declare namespace Phoenix {
   /// shows whichever frame is due when it draws one elsewhere.
   /// `radius` rounds a `uri` image's corners, in pixels (Desktop Phoenix only); half the icon's size
   /// or more draws it round.
-  type RenderedIcon = { color?: number; uri?: string; radius?: number } & (
-    | { svg: string }
-    | { frames: string[]; frameMs?: number }
-  );
+  interface RenderedRichTooltip {
+    title: string;
+    subtitle?: string;
+    context?: string;
+    iconAsset?: string;
+    avatars?: string[];
+    extraCount?: number;
+  }
+
+  type RenderedIcon = {
+    color?: number;
+    uri?: string;
+    radius?: number;
+    size?: number;
+    id?: string;
+    asset?: string;
+    tooltip?: string;
+    richTooltip?: RenderedRichTooltip;
+    voiceJoin?: { guildId?: string | null; channelId: string };
+  } & ({ svg: string } | { frames: string[]; frameMs?: number });
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
@@ -2062,6 +2078,8 @@ declare namespace Phoenix {
     /// Makes left-clicking the composer's `+` button open the native file picker directly, while
     /// Shift+click opens the `+` menu, until the returned function runs. Desktop only.
     enableBetterUploadButton?(): Remover;
+    /// Returns true when a voice-join confirmation plugin (e.g. `double-click-voice-channel`) is active.
+    isDoubleClickVoiceEnabled?(): boolean;
     /// Skips Discord's "Leaving Discord / Trust this domain" external link confirmation modal
     /// for website domains and/or custom protocols until the returned function runs. Desktop only.
     setAlwaysTrust?(options?: boolean | { domain?: boolean; protocol?: boolean }): Remover;

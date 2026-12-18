@@ -124,6 +124,8 @@ pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
 #[cfg(desktop_locators)]
+pub mod tooltip;
+#[cfg(desktop_locators)]
 pub mod wheel;
 
 #[cfg(desktop_locators)]
@@ -683,6 +685,12 @@ pub const LOCATORS: &[Locator] = &[
          let gpui = gpui::gpui(ix)?;
          composer::mini_popover_collect(ix, &gpui).map(|at| format!("{at:#x}"))
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "node component",
+      families: DESKTOP,
+      run:      |ix| user_panel::node_component(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1970,6 +1978,20 @@ pub const LOCATORS: &[Locator] = &[
             "render {}, server id at self+{:#x}",
             hookable(ix, found.render)?,
             found.guild
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "tooltip render",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = tooltip::tooltip_render(ix)?;
+         Ok(format!(
+            "render {}, text +{:#x}, custom_content +{:#x}",
+            hookable(ix, found.render)?,
+            found.text,
+            found.custom_content
          ))
       },
    },

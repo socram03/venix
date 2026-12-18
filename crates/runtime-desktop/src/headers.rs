@@ -349,6 +349,7 @@ type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
 
 /// Finds [`Located`]. Runs before any hook goes in.
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
+   init_icon_node_fns(ix);
    let found = crate::located::HEADER.get(ix)?;
    if found.sites.len() > SITES {
       return Err(format!("{} header name calls", found.sites.len()));
@@ -571,12 +572,165 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
 
 /// The icons the header decorations drew for `message_id`'s author.
 #[cfg(arm64_desktop)]
-fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+fn icons_for_message(message_id: u64) -> Vec<crate::gpui::Icon> {
    drawn_for_message(message_id)
       .into_iter()
       .flat_map(|item| item.icons)
-      .map(|icon| (icon.path(), icon.color))
       .collect()
+}
+
+type NodeComponentFn = unsafe extern "C" fn(
+   *mut u8,
+   *const u8,
+   usize,
+   *mut crate::gpui::RcInner,
+   *const crate::gpui::RcFnVtbl,
+   *mut c_void,
+) -> *mut u8;
+type NodePushFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
+
+struct IconNodeFns {
+   node_new:  NodeNewFn,
+   component: NodeComponentFn,
+   push:      NodePushFn,
+}
+
+#[derive(Clone)]
+struct IconNodeSpec {
+   icon:       crate::gpui::Icon,
+   default_px: f32,
+}
+
+const ICON_NODE_CAP: usize = 0x400;
+const MAX_ICON_SPECS: usize = 1024;
+
+static ICON_NODE_FNS: OnceLock<IconNodeFns> = OnceLock::new();
+static ICON_NODE_SPECS: LazyLock<Mutex<std::collections::HashMap<u64, IconNodeSpec>>> =
+   LazyLock::new(Mutex::default);
+
+fn init_icon_node_fns(ix: &crate::located::LazyIndex<'_>) {
+   if ICON_NODE_FNS.get().is_some() {
+      return;
+   }
+   let component = match crate::located::NODE_COMPONENT.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop headers: node component unavailable ({err}), interactive badges fall back to static SVG");
+         return;
+      },
+   };
+   let ctor = match crate::sret_wrap(component.component) {
+      Ok(ctor) => ctor,
+      Err(err) => {
+         log::warn!("desktop headers: node component thunk failed: {err}");
+         return;
+      },
+   };
+   // SAFETY: located and ABI-checked from Discord's `row-ring` wrapper.
+   let fns = unsafe {
+      IconNodeFns {
+         node_new:  std::mem::transmute::<usize, NodeNewFn>(component.node_new),
+         component: std::mem::transmute::<usize, NodeComponentFn>(ctor),
+         push:      std::mem::transmute::<usize, NodePushFn>(component.push),
+      }
+   };
+   let _ = ICON_NODE_FNS.set(fns);
+   log::info!("desktop headers: interactive NodeComponent ready");
+}
+
+fn register_icon_spec(icon: crate::gpui::Icon, default_px: f32) -> u64 {
+   use std::hash::{
+      DefaultHasher,
+      Hash,
+      Hasher,
+   };
+   let mut hasher = DefaultHasher::new();
+   icon.hash(&mut hasher);
+   default_px.to_bits().hash(&mut hasher);
+   let key = hasher.finish() | 1;
+   let mut specs = ICON_NODE_SPECS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   if specs.len() >= MAX_ICON_SPECS && !specs.contains_key(&key) {
+      specs.clear();
+   }
+   specs.insert(key, IconNodeSpec { icon, default_px });
+   key
+}
+
+const unsafe fn noop_icon_drop(_: *mut u8) {}
+
+static ICON_NODE_VTBL: crate::gpui::RcFnVtbl = crate::gpui::RcFnVtbl {
+   drop_in_place: noop_icon_drop as *const c_void,
+   ..crate::gpui::RcFnVtbl::for_u64(call_icon_node as *const c_void)
+};
+
+fn render_icon_node(key: u64, app: usize) -> Option<crate::gpui::RawAnyElement> {
+   let spec = ICON_NODE_SPECS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(&key)
+      .cloned()?;
+   std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      crate::gpui::with_app(std::ptr::with_exposed_provenance_mut(app), || {
+         crate::gpui::build_interactive_icon(&spec.icon, spec.default_px)
+      })
+   }))
+   .ok()
+   .flatten()
+}
+
+#[cfg(not(arm64_desktop))]
+unsafe extern "C" fn call_icon_node(
+   out: *mut crate::gpui::RawAnyElement,
+   data: *const u64,
+   _window: usize,
+   app: usize,
+) -> *mut crate::gpui::RawAnyElement {
+   // SAFETY: `data` points to the `u64` key stored in `RcInner`.
+   let key = unsafe { *data };
+   let element = render_icon_node(key, app).unwrap_or_else(crate::gpui::RawAnyElement::zeroed);
+   // SAFETY: `out` is Discord's `AnyElement` return slot.
+   unsafe { out.write(element) };
+   out
+}
+
+#[cfg(arm64_desktop)]
+unsafe extern "C" fn call_icon_node(
+   data: *const u64,
+   _window: usize,
+   app: usize,
+) -> crate::gpui::RawAnyElement {
+   // SAFETY: `data` points to the `u64` key stored in `RcInner`.
+   let key = unsafe { *data };
+   render_icon_node(key, app).unwrap_or_else(crate::gpui::RawAnyElement::zeroed)
+}
+
+fn push_interactive_icon_node(
+   node: *mut c_void,
+   icon: &crate::gpui::Icon,
+   default_px: f32,
+) -> Option<*mut c_void> {
+   let fns = ICON_NODE_FNS.get()?;
+   let key = register_icon_spec(icon.clone(), default_px);
+   let rc = crate::gpui::alloc_rc_u64(key)?;
+   let node_key = crate::gpui::intern_str(&format!("sunbird-node-{:02x}", key & 0xFF));
+   let mut element = crate::gpui::Scratch::<ICON_NODE_CAP>::zeroed();
+   // SAFETY: `fns` was located and ABI-checked from Discord's `row-ring`
+   // builder; `rc` is owned by the component and freed by Discord.
+   let updated = unsafe {
+      let fallback = (fns.node_new)();
+      (fns.component)(
+         element.as_mut_ptr(),
+         node_key.as_ptr(),
+         node_key.len(),
+         rc,
+         &raw const ICON_NODE_VTBL,
+         fallback,
+      );
+      (fns.push)(node, element.as_mut_ptr())
+   };
+   Some(updated)
 }
 
 /// What the header decorations drew for the author of the message at
@@ -590,24 +744,36 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccess
    drawn_for_message(message_id)
 }
 
-/// Appends `icons` to `node`, each in a `size` px box.
+/// Appends `icons` to `node`, each in a `size` px box (or as a full native GPUI
+/// interactive badge component when `icon.is_interactive()`).
 fn append_icons(
    mut node: *mut c_void,
    svg_new: SvgNewFn,
    push_svg: PushSvgFn,
    svg_color: usize,
    size: f32,
-   icons: Vec<(&'static str, Option<u32>)>,
+   icons: Vec<crate::gpui::Icon>,
 ) -> *mut c_void {
-   for (path, color) in icons {
+   for icon in icons {
+      if icon.is_interactive()
+         && let Some(next) = push_interactive_icon_node(node, &icon, size)
+      {
+         node = next;
+         if node.is_null() {
+            break;
+         }
+         continue;
+      }
+      let path = icon.path();
+      let draw_size = icon.size.map_or(size, f32::from);
       let mut leaf = [0u64; LEAF_WORDS];
       let leaf = leaf.as_mut_ptr().cast::<u8>();
       // SAFETY: `leaf` has room for the node SVG leaf; Discord copies `path`
       // into its own string, and `push_svg` moves the leaf into the node and
       // returns the node's handle, which may be a fresh clone.
       unsafe {
-         svg_new(leaf, path.as_ptr(), path.len(), size);
-         if let Some(argb) = color {
+         svg_new(leaf, path.as_ptr(), path.len(), draw_size);
+         if let Some(argb) = icon.color {
             leaf.add(svg_color).cast::<u32>().write_unaligned(1);
             leaf
                .add(svg_color + 4)
@@ -768,11 +934,7 @@ fn append_drawn(
                nodes.push_svg,
                nodes.svg_color,
                icon_size,
-               item
-                  .icons
-                  .into_iter()
-                  .map(|icon| (icon.path(), icon.color))
-                  .collect(),
+               item.icons,
             )
          },
       };
@@ -878,6 +1040,7 @@ pub mod arm64 {
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      super::init_icon_node_fns(ix);
       let header = match crate::located::HEADER.get(ix) {
          Ok(header) => header,
          Err(err) => {

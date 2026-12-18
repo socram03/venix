@@ -19,7 +19,8 @@
     "read-all",
     "shiki-codeblocks",
     "show-connections",
-    "valid-reply"
+    "valid-reply",
+    "voice-indicator"
   ],
   "officialWasmPlugins": [
     "anonymise-file-names",
@@ -32,8 +33,7 @@
     "no-ads",
     "reverse-image-search",
     "show-timeout-duration",
-    "taptap",
-    "voice-indicator"
+    "taptap"
   ],
   "pluginsJson": {
     "settings": {

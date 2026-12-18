@@ -94,6 +94,7 @@ mod safe_mode;
 mod selectable;
 mod server_list;
 mod server_tooltip;
+mod tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -571,6 +572,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("unread_badge", || unread_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+   feature("tooltip", || tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));

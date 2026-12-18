@@ -22,6 +22,7 @@ const EXPECTED_PLUGINS = [
   "shiki-codeblocks",
   "show-connections",
   "valid-reply",
+  "voice-indicator",
 ];
 
 function pad(id: string): string {
@@ -826,6 +827,126 @@ describe("always-trust", () => {
 
     h.unload();
     expect(h.alwaysTrustConfigs).toEqual([]);
+  });
+});
+
+describe("voice-indicator", () => {
+  test("renders interactive tooltipped voice badges with channel info and click/double-click join hint", async () => {
+    const h = loadBuiltPlugin("voice-indicator");
+    expect(h.banner.platform).toEqual(["desktop"]);
+    expect([...h.banner.permissions]).toEqual(["gateway"]);
+    expect(h.memberDecorations).toHaveLength(1);
+    expect(h.messageHeaderDecorations).toHaveLength(1);
+
+    const gid = "700000000000000001";
+    const cid = "800000000000000001";
+    const uid = "111111111111111111";
+    const peer = "222222222222222222";
+
+    h.db.run("INSERT INTO guilds (k, v) VALUES (?, ?)", [
+      pad(gid),
+      JSON.stringify({ id: gid, properties: { name: "ClipThat" } }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(gid)}:${pad(cid)}`,
+      JSON.stringify({ id: cid, guild_id: gid, type: 2, name: "General" }),
+    ]);
+    h.db.run("INSERT INTO users (k, v) VALUES (?, ?)", [
+      pad(uid),
+      JSON.stringify({ id: uid, username: "alice", avatar: "alicehash", discriminator: "0" }),
+    ]);
+    h.db.run("INSERT INTO users (k, v) VALUES (?, ?)", [
+      pad(peer),
+      JSON.stringify({ id: peer, username: "bob", avatar: "bobhash", discriminator: "0" }),
+    ]);
+
+    h.emitGateway("voiceStateUpdate", {
+      guild_id: gid,
+      channel_id: cid,
+      user_id: uid,
+      self_mute: false,
+      self_deaf: false,
+      self_stream: false,
+      member: {
+        avatar: "aliceguildhash",
+        user: { id: uid, username: "alice", avatar: "alicehash", discriminator: "0" },
+      },
+    });
+    h.emitGateway("voiceStateUpdate", {
+      guild_id: gid,
+      channel_id: cid,
+      user_id: peer,
+      self_mute: false,
+      self_deaf: false,
+      member: { nick: "Bobby", user: { id: peer, username: "bob", avatar: "bobhash", discriminator: "0" } },
+    });
+    await Bun.sleep(15);
+
+    const rendered = h.memberDecorations[0]!.options.render({ userId: uid }) as {
+      icons?: {
+        id?: string;
+        asset?: string;
+        color?: number;
+        size?: number;
+        tooltip?: string;
+        richTooltip?: {
+          title: string;
+          subtitle?: string;
+          context?: string;
+          iconAsset?: string;
+          avatars?: string[];
+          extraCount?: number;
+        };
+        voiceJoin?: { guildId?: string | null; channelId: string };
+      }[];
+    };
+    expect(rendered.icons).toHaveLength(1);
+    expect(rendered.icons![0]?.id).toBe(`m:${uid}`);
+    expect(rendered.icons![0]?.asset).toBe("icons/VoiceNormal.svg");
+    expect(rendered.icons![0]?.color).toBeUndefined();
+    expect(rendered.icons![0]?.size).toBe(16);
+    expect(rendered.icons![0]?.tooltip).toBe("In Voice Chat · #General (ClipThat)");
+    expect(rendered.icons![0]?.richTooltip).toEqual({
+      title: "In Voice Chat",
+      subtitle: "#General",
+      context: "ClipThat",
+      iconAsset: "icons/VoiceNormal.svg",
+      avatars: [
+        `https://cdn.discordapp.com/guilds/${gid}/users/${uid}/avatars/aliceguildhash.png?size=64`,
+        `https://cdn.discordapp.com/avatars/${peer}/bobhash.png?size=64`,
+      ],
+      extraCount: 0,
+    });
+    expect(rendered.icons![0]?.voiceJoin).toEqual({ guildId: gid, channelId: cid });
+
+    // Message header icon is larger (18px), muted swaps to MicrophoneSlash, and coloredIcons tints it
+    h.setSetting("coloredIcons", true);
+    h.emitGateway("voiceStateUpdate", {
+      guild_id: gid,
+      channel_id: cid,
+      user_id: uid,
+      self_mute: true,
+      self_deaf: false,
+    });
+    const muted = h.messageHeaderDecorations[0]!.options.render({ userId: uid }) as {
+      icons?: { id?: string; asset?: string; size?: number; color?: number }[];
+    };
+    expect(muted.icons![0]?.id).toBe(`h:${uid}`);
+    expect(muted.icons![0]?.asset).toBe("icons/MicrophoneSlash.svg");
+    expect(muted.icons![0]?.size).toBe(18);
+    expect(muted.icons![0]?.color).toBe(0xfff23f43);
+
+    // Leaving voice removes badge
+    h.emitGateway("voiceStateUpdate", {
+      guild_id: gid,
+      channel_id: null,
+      user_id: uid,
+    });
+    expect(h.memberDecorations[0]!.options.render({ userId: uid })).toBeNull();
+
+    h.unload();
+    expect(h.memberDecorations).toHaveLength(0);
+    expect(h.messageHeaderDecorations).toHaveLength(0);
   });
 });
 

@@ -74,6 +74,7 @@ export interface LoadedPluginHarness {
   favoriteEmojiSets: string[][];
   losslessMediaModes: string[];
   betterUploadEnabled: boolean;
+  doubleClickVoiceEnabled: boolean;
   alwaysTrustConfigs: { domain: boolean; protocol: boolean }[];
   codeHighlightConfigs: unknown[];
   shortcuts: { key: string; ctrl?: boolean; shift?: boolean; alt?: boolean; run(): void }[];
@@ -98,6 +99,10 @@ export interface LoadedPluginHarness {
   }[];
   memberDecorations: {
     options: Parameters<NonNullable<Phoenix.Ui["addMemberDecoration"]>>[0];
+    updates: (string | undefined)[];
+  }[];
+  messageHeaderDecorations: {
+    options: Parameters<NonNullable<Phoenix.Ui["addMessageHeaderDecoration"]>>[0];
     updates: (string | undefined)[];
   }[];
   profileSections: Parameters<Phoenix.Ui["addProfileSection"]>[0][];
@@ -215,6 +220,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
   const messageActions: LoadedPluginHarness["messageActions"] = [];
   const messageAccessories: LoadedPluginHarness["messageAccessories"] = [];
   const memberDecorations: LoadedPluginHarness["memberDecorations"] = [];
+  const messageHeaderDecorations: LoadedPluginHarness["messageHeaderDecorations"] = [];
   const profileSections: LoadedPluginHarness["profileSections"] = [];
   const profileTabs: LoadedPluginHarness["profileTabs"] = [];
   const composerButtons: LoadedPluginHarness["composerButtons"] = [];
@@ -231,12 +237,20 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
 
   const gatewaySignals: Record<string, { __event: string }> = {
     ready: { __event: "ready" },
+    readySupplemental: { __event: "readySupplemental" },
     messageCreate: { __event: "messageCreate" },
     messageUpdate: { __event: "messageUpdate" },
     messageDelete: { __event: "messageDelete" },
     messageDeleteBulk: { __event: "messageDeleteBulk" },
     guildCreate: { __event: "guildCreate" },
     guildUpdate: { __event: "guildUpdate" },
+    guildDelete: { __event: "guildDelete" },
+    initialGuild: { __event: "initialGuild" },
+    passiveUpdateV2: { __event: "passiveUpdateV2" },
+    voiceStateUpdate: { __event: "voiceStateUpdate" },
+    voiceStateUpdateBatch: { __event: "voiceStateUpdateBatch" },
+    callCreate: { __event: "callCreate" },
+    callDelete: { __event: "callDelete" },
   };
 
   const mockPhoenix = {
@@ -488,6 +502,23 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
           },
         );
       },
+      addMessageHeaderDecoration(
+        options: Parameters<NonNullable<Phoenix.Ui["addMessageHeaderDecoration"]>>[0],
+      ) {
+        const entry = { options, updates: [] as (string | undefined)[] };
+        messageHeaderDecorations.push(entry);
+        return Object.assign(
+          () => {
+            const idx = messageHeaderDecorations.indexOf(entry);
+            if (idx >= 0) messageHeaderDecorations.splice(idx, 1);
+          },
+          {
+            update(id?: string) {
+              entry.updates.push(id);
+            },
+          },
+        );
+      },
       addProfileSection(options: Parameters<Phoenix.Ui["addProfileSection"]>[0]) {
         profileSections.push(options);
         return () => {
@@ -583,6 +614,9 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
           harness.betterUploadEnabled = false;
         };
       },
+      isDoubleClickVoiceEnabled() {
+        return harness.doubleClickVoiceEnabled;
+      },
       setAlwaysTrust(options?: { domain?: boolean; protocol?: boolean }) {
         const entry = {
           domain: options?.domain ?? true,
@@ -668,6 +702,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     favoriteEmojiSets,
     losslessMediaModes,
     betterUploadEnabled: false,
+    doubleClickVoiceEnabled: false,
     alwaysTrustConfigs,
     codeHighlightConfigs,
     shortcuts,
@@ -679,6 +714,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     messageActions,
     messageAccessories,
     memberDecorations,
+    messageHeaderDecorations,
     profileSections,
     profileTabs,
     composerButtons,

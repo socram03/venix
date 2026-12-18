@@ -149,6 +149,10 @@ use phoenix_sigs::{
          self,
          Tooltip,
       },
+      tooltip::{
+         self,
+         TooltipRender,
+      },
       stream::{
          self,
          StreamQuality,
@@ -400,6 +404,10 @@ pub static MINI_POPOVER_COLLECT: Locator<usize> =
    Locator::new("composer::mini_popover_collect", |ix| {
       phoenix_sigs::locate::composer::mini_popover_collect(ix, &GPUI.get(ix)?)
    });
+pub static NODE_COMPONENT: Locator<phoenix_sigs::locate::user_panel::NodeComponent> =
+   Locator::new("user_panel::node_component", |ix| {
+      phoenix_sigs::locate::user_panel::node_component(ix)
+   });
 pub static MASKED_LINKS: Locator<MaskedLinks> =
    Locator::new("masked_link::masked_links", |ix| masked_link::masked_links(ix));
 pub static CODE_HIGHLIGHT: Locator<usize> =
@@ -440,6 +448,8 @@ pub static STREAM_QUALITY: Locator<StreamQuality> =
    Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
 pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
+pub static TOOLTIP_RENDER: Locator<TooltipRender> =
+   Locator::new("tooltip::tooltip_render", |ix| tooltip::tooltip_render(ix));
 pub static HEADER: Locator<locate::header::MessageHeader> =
    Locator::new("header::message_header", |ix| locate::header::message_header(ix));
 /// Read before the arm64 header hooks rewrite `child_node` and the producer.
@@ -519,6 +529,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &AVATAR_VIEWER,
       &ATTACH_CLICK,
       &MINI_POPOVER_COLLECT,
+      &NODE_COMPONENT,
       &MASKED_LINKS,
       &CODE_HIGHLIGHT,
       &FAVORITE_MEDIA,
@@ -537,6 +548,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,
       &SERVER_TOOLTIP,
+      &TOOLTIP_RENDER,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
       #[cfg(any(x86_desktop, target_os = "macos"))]

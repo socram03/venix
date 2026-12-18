@@ -329,6 +329,11 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
    if placements.is_empty() {
       placements = setter_placements(ix, new, &unset);
    }
+   if placements.values().all(|&constant| !constant) {
+      for (field, constant) in direct_placements(ix, new, &stubs, &unset) {
+         *placements.entry(field).or_default() |= constant;
+      }
+   }
    // arm64 callers also set the byte before the placement this way, from a
    // flag they computed. Only the placement is ever set to a constant side.
    let constant = placements
@@ -348,6 +353,78 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
          ))
       },
    }
+}
+
+/// Direct constant byte stores (`TooltipPlacement` 0..=3) into `Clickable::new`'s
+/// return slot immediately after the call, before any outlined full-struct copy.
+fn direct_placements(
+   ix: &Index<'_>,
+   new: &Func<'_>,
+   stubs: &[usize],
+   unset: &[usize],
+) -> BTreeMap<usize, bool> {
+   let isa = ix.isa;
+   let sret = isa.sret();
+   let sp = isa.sp();
+   let mut placements = BTreeMap::<usize, bool>::new();
+   for caller in new.flat_callers().iter() {
+      let steps = caller.steps();
+      for (at, step) in steps.iter().enumerate() {
+         let Op::Call(callee) = step.op else {
+            continue;
+         };
+         if callee != new.start && !stubs.contains(&callee) {
+            continue;
+         }
+         let Some(start) = steps[..at].iter().rev().take(6).find_map(|prev| {
+            match prev.op {
+               Op::Offset { reg, base, offset } if reg == sret && base == sp => Some(offset),
+               _ => None,
+            }
+         }) else {
+            continue;
+         };
+         for (idx, after) in steps.iter().enumerate().skip(at + 1).take(8) {
+            if matches!(after.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_)) {
+               break;
+            }
+            let Op::Store {
+               value,
+               base,
+               offset,
+               size: 1,
+            } = after.op
+            else {
+               continue;
+            };
+            if base != sp {
+               continue;
+            }
+            let Some(field) = offset
+               .checked_sub(start)
+               .and_then(|diff| usize::try_from(diff).ok())
+               .filter(|&field| field > 0x100 && unset.contains(&field))
+            else {
+               continue;
+            };
+            let resolved = match value {
+               _ if isa.is_zero(value) => Some(0u64),
+               Value::Imm(v) => Some(v),
+               Value::Reg(held) => {
+                  steps[at + 1..idx].iter().rev().find_map(|prev| {
+                     match prev.op {
+                        Op::Imm { reg, value } if reg == held => Some(value),
+                        _ => None,
+                     }
+                  })
+               },
+            };
+            let is_side = resolved.is_some_and(|v| v <= 3);
+            *placements.entry(field).or_default() |= is_side;
+         }
+      }
+   }
+   placements
 }
 
 /// The placements `new`'s callers set through byte setters, which macOS x64

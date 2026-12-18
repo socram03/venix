@@ -237,13 +237,24 @@ fn parse_rendered(
    may_load: MayLoad<'_>,
    message: Option<u64>,
 ) -> Option<RenderedAccessory> {
-   parse_rendered_with_links(value, priority, may_load, NO_LINKS, message)
+   parse_rendered_with_media(value, priority, may_load, may_load, NO_LINKS, message)
 }
 
 fn parse_rendered_with_links(
    value: &Value<'_>,
    priority: i32,
    may_load: MayLoad<'_>,
+   may_link: MayLink<'_>,
+   message: Option<u64>,
+) -> Option<RenderedAccessory> {
+   parse_rendered_with_media(value, priority, may_load, may_load, may_link, message)
+}
+
+fn parse_rendered_with_media(
+   value: &Value<'_>,
+   priority: i32,
+   may_load: MayLoad<'_>,
+   may_load_tooltip: MayLoad<'_>,
    may_link: MayLink<'_>,
    message: Option<u64>,
 ) -> Option<RenderedAccessory> {
@@ -289,7 +300,7 @@ fn parse_rendered_with_links(
          .ok()
          .flatten()
          .map(to_argb);
-      let icons = parse_icons(obj, may_load);
+      let icons = parse_icons(obj, may_load, may_load_tooltip);
       let cards = message.map_or_else(Vec::new, |mid| {
          parse_cards(obj, may_load, may_link, mid)
       });
@@ -462,9 +473,183 @@ fn parse_card(
 /// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
 /// with each `uri` kept where `may_load` allows it. Empty where icons cannot
 /// be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon> {
+fn parse_icon_frames(icon: &Object<'_>) -> Option<std::sync::Arc<[&'static str]>> {
    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
    const MAX_FRAMES: usize = 60;
+   if let Some(asset) = icon
+      .get::<_, Option<String>>("asset")
+      .ok()
+      .flatten()
+      .and_then(|asset| icons::builtin(&asset))
+   {
+      return Some(std::sync::Arc::from([asset]));
+   }
+   let sources = match icon.get::<_, Option<Vec<String>>>("frames").ok().flatten() {
+      Some(frames) => frames,
+      None => vec![icon.get::<_, String>("svg").ok()?],
+   };
+   sources
+      .iter()
+      .take(MAX_FRAMES)
+      .map(|svg| icons::register(svg))
+      .collect::<Option<std::sync::Arc<[_]>>>()
+      .filter(|frames| !frames.is_empty())
+}
+
+fn parse_rich_tooltip(
+   icon: &Object<'_>,
+   may_load: MayLoad<'_>,
+) -> Option<std::sync::Arc<crate::tooltip::RichTooltip>> {
+   let obj = icon.get::<_, Option<Object<'_>>>("richTooltip").ok().flatten()?;
+   let str_opt = |key: &str| {
+      obj.get::<_, Option<String>>(key)
+         .ok()
+         .flatten()
+         .map(|s| s.trim().to_owned())
+         .filter(|s| !s.is_empty())
+         .map(std::sync::Arc::<str>::from)
+   };
+   let title = str_opt("title")?;
+   let subtitle = str_opt("subtitle");
+   let context = str_opt("context");
+   let icon_asset = obj
+      .get::<_, Option<String>>("iconAsset")
+      .ok()
+      .flatten()
+      .and_then(|asset| crate::icons::builtin(&asset));
+   let avatars = obj
+      .get::<_, Option<Array<'_>>>("avatars")
+      .ok()
+      .flatten()
+      .map(|list| {
+         list
+            .iter::<String>()
+            .filter_map(Result::ok)
+            .filter(|uri| may_load(uri))
+            .take(13)
+            .map(std::sync::Arc::<str>::from)
+            .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 0..=9999 first"
+   )]
+   let extra_count = obj
+      .get::<_, Option<f64>>("extraCount")
+      .ok()
+      .flatten()
+      .filter(|n| n.is_finite())
+      .map_or(0, |n| n.clamp(0.0, 9999.0) as u32);
+   Some(std::sync::Arc::new(crate::tooltip::RichTooltip {
+      title,
+      subtitle,
+      context,
+      icon_asset,
+      avatars,
+      extra_count,
+   }))
+}
+
+fn parse_one_icon(
+   icon: &Object<'_>,
+   may_load: MayLoad<'_>,
+   may_load_tooltip: MayLoad<'_>,
+) -> Option<crate::gpui::Icon> {
+   let frames = parse_icon_frames(icon)?;
+   let color = icon
+      .get::<_, Option<f64>>("color")
+      .ok()
+      .flatten()
+      .map(to_argb);
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 16..=10000 ms first"
+   )]
+   let frame_ms = icon
+      .get::<_, Option<f64>>("frameMs")
+      .ok()
+      .flatten()
+      .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
+   let uri = icon
+      .get::<_, Option<String>>("uri")
+      .ok()
+      .flatten()
+      .filter(|uri| may_load(uri))
+      .map(std::sync::Arc::from);
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 0..=64 px first"
+   )]
+   let radius = icon
+      .get::<_, Option<f64>>("radius")
+      .ok()
+      .flatten()
+      .filter(|radius| radius.is_finite())
+      .map_or(0, |radius| radius.clamp(0.0, 64.0) as u8);
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 10..=32 px first"
+   )]
+   let size = icon
+      .get::<_, Option<f64>>("size")
+      .ok()
+      .flatten()
+      .filter(|px| px.is_finite())
+      .map(|px| px.clamp(10.0, 32.0) as u8);
+   let id = icon
+      .get::<_, Option<String>>("id")
+      .ok()
+      .flatten()
+      .filter(|id| !id.trim().is_empty())
+      .map(std::sync::Arc::from);
+   let tooltip = icon
+      .get::<_, Option<String>>("tooltip")
+      .ok()
+      .flatten()
+      .filter(|tip| !tip.trim().is_empty())
+      .map(std::sync::Arc::from);
+   let rich_tooltip = parse_rich_tooltip(icon, may_load_tooltip);
+   let voice_join = icon
+      .get::<_, Option<Object<'_>>>("voiceJoin")
+      .ok()
+      .flatten()
+      .and_then(|vj| {
+         let channel = vj
+            .get::<_, Option<String>>("channelId")
+            .ok()
+            .flatten()
+            .and_then(|id| id.parse::<u64>().ok())?;
+         let guild = vj
+            .get::<_, Option<String>>("guildId")
+            .ok()
+            .flatten()
+            .and_then(|id| id.parse::<u64>().ok());
+         Some((guild, channel))
+      });
+   Some(crate::gpui::Icon {
+      frames,
+      frame_ms,
+      color,
+      uri,
+      radius,
+      size,
+      id,
+      tooltip,
+      rich_tooltip,
+      voice_join,
+   })
+}
+
+fn parse_icons(
+   obj: &Object<'_>,
+   may_load: MayLoad<'_>,
+   may_load_tooltip: MayLoad<'_>,
+) -> Vec<crate::gpui::Icon> {
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
       return Vec::new();
    };
@@ -472,57 +657,7 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
       .iter::<Object<'_>>()
       .filter_map(Result::ok)
       .take(8)
-      .filter_map(|icon| {
-         let frames = match icon.get::<_, Option<Vec<String>>>("frames").ok().flatten() {
-            Some(frames) => frames,
-            None => vec![icon.get::<_, String>("svg").ok()?],
-         };
-         let frames = frames
-            .iter()
-            .take(MAX_FRAMES)
-            .map(|svg| icons::register(svg))
-            .collect::<Option<std::sync::Arc<[_]>>>()
-            .filter(|frames| !frames.is_empty())?;
-         let color = icon
-            .get::<_, Option<f64>>("color")
-            .ok()
-            .flatten()
-            .map(to_argb);
-         #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to 16..=10000 ms first"
-         )]
-         let frame_ms = icon
-            .get::<_, Option<f64>>("frameMs")
-            .ok()
-            .flatten()
-            .map_or(100, |ms| ms.clamp(16.0, 10_000.0) as u32);
-         let uri = icon
-            .get::<_, Option<String>>("uri")
-            .ok()
-            .flatten()
-            .filter(|uri| may_load(uri))
-            .map(std::sync::Arc::from);
-         #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to 0..=64 px first"
-         )]
-         let radius = icon
-            .get::<_, Option<f64>>("radius")
-            .ok()
-            .flatten()
-            .filter(|radius| radius.is_finite())
-            .map_or(0, |radius| radius.clamp(0.0, 64.0) as u8);
-         Some(crate::gpui::Icon {
-            frames,
-            frame_ms,
-            color,
-            uri,
-            radius,
-         })
-      })
+      .filter_map(|icon| parse_one_icon(&icon, may_load, may_load_tooltip))
       .collect()
 }
 
@@ -685,15 +820,20 @@ fn evaluate_decorations_in_ctx<'js>(
          .catch(ctx)
       {
          Ok(val) => {
-            // Member and message header rows draw only the SVG.
+            // Member and message header rows draw only the SVG inline, while
+            // rich tooltips render inside Mana's Tooltip::render with `&mut App`
+            // so Discord CDN avatars load cleanly.
             let web: MayLoad<'_> = &|uri| web_image(ctx, &decoration.plugin, uri);
             let may_load = if place == Place::Channels { web } else { NO_IMAGES };
-            out.extend(parse_rendered(&val, decoration.priority, may_load, None).map(|rendered| {
-               RenderedAccessory {
-                  side: decoration.side,
-                  ..rendered
-               }
-            }));
+            out.extend(
+               parse_rendered_with_media(&val, decoration.priority, may_load, web, NO_LINKS, None)
+                  .map(|rendered| {
+                     RenderedAccessory {
+                        side: decoration.side,
+                        ..rendered
+                     }
+                  }),
+            );
          },
          Err(err) => log::error!("[{}] {} render: {err}", decoration.plugin, api_name(place)),
       }
@@ -3946,6 +4086,10 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             composer::attach::release(id);
          })
       })?,
+   )?;
+   ui.set(
+      "isDoubleClickVoiceEnabled",
+      Function::new(ctx.clone(), crate::voice_join::wasm_active)?,
    )?;
    let trust_owner = plugin.to_owned();
    ui.set(
