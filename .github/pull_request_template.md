@@ -2,14 +2,10 @@
 
 <!-- Describe what changed and why. -->
 
-## Related issue
-
-<!-- Link the issue if there is one. Use Closes #123 if this PR resolves it. -->
-
-## Testing
+## Verification
 
 <!--
-List the checks you ran, their results, and any relevant checks you skipped.
-For device testing, include the platform and Discord Phoenix build.
-Remove tokens, message content, and private account details from logs or screenshots.
+- Platform(s) and Discord Phoenix build(s) tested (e.g., macOS arm64 2.0.100825, Windows x86_64 2.0.101652)
+- Commands run (e.g., `bun test`, `cargo clippy`, `sigscan check`)
+- For UI changes, attach a screenshot or clip (remove tokens and private account/chat info)
 -->

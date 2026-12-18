@@ -7,6 +7,9 @@ on:
     paths-ignore:
       - "**.md"
       - "venix/**"
+      - ".coderabbit.yaml"
+      - ".gitattributes"
+      - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/venix-plugins.yml"
       - ".github/workflows/upstream-sync.yml"
   workflow_dispatch:

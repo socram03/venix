@@ -1,7 +1,15 @@
-# GitHub's language bar skips these, and so do the contributor line counts on sunbird.tools.
+# GitHub's language bar skips vendored/generated files.
 plugin/rquickjs-sys/** linguist-vendored
 plugin/hook/shadowhook/** linguist-vendored
 web/plugins/frida-* linguist-vendored
 **/bindings/*-linux-android.rs linguist-generated
 docs/phoenix-* linguist-generated
 *.lock linguist-generated
+
+# Venix-owned docs, templates, and review config kept on weekly upstream merges.
+README.md merge=ours
+CONTRIBUTING.md merge=ours
+AGENTS.md merge=ours
+.coderabbit.yaml merge=ours
+.github/pull_request_template.md merge=ours
+.github/ISSUE_TEMPLATE/** merge=ours

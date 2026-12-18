@@ -1,80 +1,80 @@
-# Contributing
+# Contributing to Venix
 
-Read [AGENTS.md](AGENTS.md) before changing code. It maps the crates, the build and debug loops, and the signing, privacy and style rules. For bug reports and questions, see [Help and contributing](README.md#help-and-contributing) in the README.
+Thanks for contributing to Venix! This repository is a monorepo combining our desktop-focused fork of the Sunbird/Phoenix runtime (`crates/`) with the Venix TypeScript plugin suite (`venix/`).
 
-## Where changes land
+Read [AGENTS.md](AGENTS.md) for the crate layout, build commands, and binary-locator / safety rules.
 
-Code review happens on Gerrit at [review.sunbird.tools](https://review.sunbird.tools). Gerrit owns `main` and replicates it and every tag to GitHub. GitHub `main` accepts only that replication push, so nothing merges from the GitHub side.
+## Workflow
 
-There are two ways to send a change.
+All changes go through standard **GitHub Pull Requests** against `main`:
 
-- Open a GitHub pull request as usual. A webhook imports it into Gerrit as one change with the topic `GitHub #<number>`, squashing the PR's commits into one. Pushing to the PR branch adds a new patchset. Review comments, votes and the merge all happen on Gerrit, and the PR is closed with a link to the merged commit once the change merges or is abandoned.
-- Upload to Gerrit directly. Each commit becomes its own change, and a stack of commits becomes a chain of related changes. Use this when the commits should land separately.
+1. Fork or create a feature branch from `main` (e.g., `feat/my-plugin` or `fix/tooltip-offset`).
+2. Make your changes and run the relevant checks locally.
+3. Open a pull request on GitHub with a clear summary of what changed, why, and which platform(s) and Discord Phoenix build(s) you tested on.
 
-## Uploading to Gerrit
+## Adding or Editing a Plugin (`venix/`)
 
-Sign in at review.sunbird.tools with GitHub. Add an SSH key under Settings (the GitHub sign-in can import yours), or generate an HTTP password there.
+Venix plugins are written in **TypeScript**, bundled to standalone ES modules for QuickJS with **Bun**, and tested against an in-memory SQLite + Gateway harness.
 
-```sh
-jj git remote add gerrit ssh://<github user>@review-ssh.sunbird.tools:67/sunbird-tools/sunbird
-jj config set --repo gerrit.default-remote gerrit
-jj config set --repo gerrit.default-remote-branch main
-jj gerrit upload -r <rev>
+### Structure
+
+```text
+venix/plugins/<plugin-name>/
+├── manifest.ts   # description, version (semver), author, platform, permissions
+└── src/
+    └── index.ts  # plugin entrypoint using the `phoenix` global
 ```
 
-Over HTTPS the remote is `https://review.sunbird.tools/a/sunbird-tools/sunbird`, with the HTTP password from Settings. Gerrit needs a `Change-Id` trailer on every commit, and `jj gerrit upload` adds one when it is missing. With Git, install the [commit-msg hook](https://review.sunbird.tools/tools/hooks/commit-msg) and push with `git push gerrit HEAD:refs/for/main`.
+### Checklist for a new plugin
 
-To update a change, amend the commit and upload again. The `Change-Id` trailer ties the new patchset to the existing change.
+1. Create `venix/plugins/<name>/manifest.ts` and `venix/plugins/<name>/src/index.ts`.
+   - Request only the minimum `permissions` needed (`"gateway"`, `"discord"`, `"http"`, `"messages"`, `"hooks"`).
+   - Clean up all UI registrations, listeners, and timers in `phoenix.onUnload(...)`.
+   - Bump `version` in `manifest.ts` whenever a change should auto-update installed clients.
+2. Add the plugin name to `venix/profile.json` if it should be part of the default sync profile.
+3. Add tests in `venix/tests/plugins.test.ts` covering its main behavior and unload cleanup.
+4. Run validation:
+   ```sh
+   cd venix
+   bun run typecheck
+   bun run build
+   bun test
+   ```
+5. Test it live in Discord Phoenix (copy `venix/dist/<name>.js` into Sunbird's `plugins/` folder or run `bun run sync`).
 
-## Review and submit
+## Runtime, Hooks, and Locators (`crates/`)
 
-A change submits once it has Code-Review +2, Verified +1 and no unresolved comments. Gerrit rebases it onto `main` at submit, so only a conflict needs a manual rebase. Merge commits are rejected.
+Changes to the native Rust loader (`crates/loader`), desktop runtime (`crates/runtime-desktop`), or binary locators (`crates/sigs`) target **macOS (arm64)** and **Windows (x86_64)** Desktop Phoenix.
 
-A rebase rewrites the commit, so a signed commit that Gerrit rebases lands unsigned (GitHub's "Rebase and merge" does the same). To keep a signature, rebase onto `main` yourself, sign, upload, and submit without pressing Rebase.
+### Rules
 
-## Prerelease
+- **No hardcoded binary offsets:** every Discord symbol, struct offset, or ABI check belongs in `crates/sigs` and must pass `sigscan check` on real Discord Phoenix binaries.
+- **No panics in Discord's process:** never `.unwrap()` or index unchecked on data read from Discord memory or plugin JS.
+- **Safety comments:** every `unsafe` block needs a short `// SAFETY:` comment stating the actual invariant.
+- **Keep clippy clean:**
+  ```sh
+  cargo clippy -p phoenix-sigs -p sigscan -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-loader --all-targets -- -D warnings
+  cargo test -p phoenix-sigs -p phoenix-runtime -p phoenix-runtime-desktop --lib
+  ```
+- **Verify live on a real client:** a clean build does not prove hooks or GPUI layouts work at runtime.
+  - macOS: `cargo build --profile dev-fast -p phoenix-loader && sh scripts/dev-macos.sh launch dev-fast`
+  - Windows: `.\scripts\dev.ps1 -Desktop`
+  - Binary locators: `sigscan <path-to-Discord-binary> check`
 
-Changes can be tested on the `prerelease` branch before they reach `main`. Maintainers push it straight to GitHub rather than through Gerrit. Each push is built, its site archive is attached to the rolling `prerelease-build` GitHub release, and the site then serves it on the prerelease update channel. Changes reach `main` through Gerrit as usual and ship in the next release.
+## Privacy and Security
 
-To try prereleases, turn on Prerelease Channel in Sunbird's Updater tab on desktop and restart Discord, or Update channel in Sunbird's settings on Android and tap Update. If a prerelease won't start, switch back without the app: run the installer again with `--channel stable` (`curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- --channel stable`, the same for `sunbird-macos.sh`), or on Windows run `%LOCALAPPDATA%\Sunbird\sunbird.exe --channel stable`.
+- Never commit, log, or post Discord tokens, `authorization` headers, cookies, emails, or private chat screenshots.
+- Any credential-bearing plugin setting must use `type: "secret"` so the runtime scrubs it from logs.
+- Never run account-mutating Discord API requests (friend adds, settings PATCHes, guild joins) as tests.
 
-## CI
+## Commit Style and PRs
 
-circus (https://ci.amaanq.com) builds the flake's `checks` on Linux and macOS for each change's current patchset and votes Verified. The Checks tab on the change shows each check with its log, and a change imported from a GitHub PR also reports to the PR as the `circus` status.
+- Use short, clear Conventional Commit subjects (e.g., `feat(venix): add voice-indicator plugin`, `fix(sigs): resolve clickable tooltip offset on macOS`).
+- Include a screenshot or short clip in the PR description for visual/UI changes (with private chats/names blurred or on a test server).
+- Do not commit build artifacts (`target/`, `venix/dist/`, `web/pkg/`).
 
-CI runs on its own for patchsets that a `ci-trusted` member uploads. For anyone else, it starts after a `ci-trusted` member gives the current patchset Code-Review +1, and a new patchset with different code needs that +1 again.
+## CI & Automated Releases
 
-## Plugin tests
-
-Plugins in this repository are Rust compiled to WebAssembly (see the README's Rust plugins section); a JavaScript plugin is for your own use or for sharing as a file or link, not for a pull request here. A wasm plugin comes with tests in `crates/plugin-harness/tests/plugins/<name>.rs`, named after the plugin with `_` for `-`. They are plain Rust that never ends up in the plugin: circus starts the plugin you built, with no Discord running, and the tests do what a user would and check what the plugin did.
-
-```rust
-use plugin_harness::{Api, Message, scenario};
-
-const DELETE: Api = Api::DeleteMessage {
-   channel: 500,
-   message: 900,
-};
-
-scenario!(says_when_discord_refuses, |app| {
-   app.reply(DELETE, 403);
-   app.action()
-      .press(&Message::new(900).in_channel(500).by(app.me()));
-   assert_eq!(app.toasts(), ["Delete failed: Discord returned HTTP 403"]);
-});
-```
-
-Each `scenario!` runs once as every client the plugin supports (Android, Linux, macOS, Windows), on the Discord builds `web/discord.json` pins. Cover each thing the plugin offers once: a menu row gets pressed, a command gets run, an event it listens for arrives. Edge cases are up to you. Write fixtures by hand, never from a real account's messages.
-
-For a new plugin, add its module to `main.rs` in that folder. Run the tests with `nu scripts/test-plugins.nu --linux <path to discord-phoenix>` (`--help` lists the other clients), plus a module name like `quick_delete` to run one plugin's. `quick_delete.rs` and `message_latency.rs` there are the examples to copy, and `crates/plugin-harness/src/app.rs` is what a test can do. When a test needs something `App` lacks, add it there in the same change.
-
-Scenarios run the plugin with no real Discord. When what a plugin does only shows on a real client, add a live step too: non-obvious or intricate end-to-end behavior such as rewriting or dropping a gateway event before Discord stores it, or state that has to hold across several steps. Add one function to `crates/plugin-harness/src/live.rs` that checks the result in the client, the way `clear_urls`, `block_keywords` and `no_blocked_messages` read Discord's cache, and call it from `Live::run`. Every live step runs on every patchset on every pinned client, so add one per behavior only a real client can show, not a copy of the scenarios, and skip it for plugins whose scenarios already cover what they do.
-
-## Before uploading
-
-- Commit subjects read `area: lowercase imperative`, for example `runtime: add select settings`. A body is optional and explains why.
-- Keep clippy clean on every target the change touches. AGENTS.md lists them.
-- Cut everything the change does not need: single-use helpers, repeated literals that one function can build, tag enums or options with one value, unreachable branches, checks for states something earlier already rules out, overlapping tests, and comments that restate code. Reuse what the codebase already has instead of adding a parallel version, and never remove an API or feature to make a diff smaller.
-- Test the change yourself on a real client before uploading, and say in the pull request or commit message which clients, OS versions and Discord builds you ran it on, what you checked, and which clients you did not test. This holds for changes written with an AI agent too: run what it wrote, since a clean build does not exercise the bridge, hooks or UI.
-- When a change alters what anyone sees (a plugin's rows, buttons, panels or settings, a theme, a Sunbird page), add screenshots or a short recording of it on each client you tested, in the pull request description or linked from a comment on the Gerrit change. A visual change without them is not reviewed.
-- Never include tokens, message content or private account details in commits, logs or screenshots. Take screenshots on a test account, or blur chats, names and servers first.
+- **`Venix Plugins` (`.github/workflows/venix-plugins.yml`):** runs on `venix/**` pushes (~15s), executes `typecheck`, `build`, and `bun test`, and publishes the rolling `venix-latest` GitHub Release (`external.json` + `.js` bundles).
+- **`Venix Fork Release` (`.github/workflows/venix-release.yml`):** runs on Rust/loader/script pushes, builds native `macos-arm64` and `windows-x86_64` artifacts, publishes the latest GitHub Release, and deploys the auto-update index to GitHub Pages (`https://socram03.github.io/venix/`).
+- **`Upstream Sync` (`.github/workflows/upstream-sync.yml`):** weekly merge from `sunbird-tools/sunbird` `main` (preserves Venix-owned docs, configs, and workflows automatically).

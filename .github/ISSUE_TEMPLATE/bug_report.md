@@ -1,27 +1,25 @@
 ---
 name: Bug report
-about: Report a problem with Sunbird or a bundled plugin.
+about: Report a bug in Venix (runtime, launcher, or plugin).
 ---
 
 ## What happened?
 
-<!-- Describe what you saw and what you expected to happen. -->
+<!-- Describe what happened and what you expected instead. -->
 
 ## Steps to reproduce
 
-<!-- List the steps that trigger the bug. Include any relevant plugin settings. -->
+<!-- List the steps to reproduce the issue and any relevant plugin settings. -->
 
 ## Environment
 
-- Operating system and version:
-- Device model or CPU architecture:
-- Sunbird version (shown in Settings):
-- Discord Phoenix version or build number:
+- Operating system and architecture (e.g., macOS arm64, Windows x86_64):
+- Venix / Sunbird version (Settings -> Updater):
+- Discord Phoenix version / build number:
 - Plugin name and version (if applicable):
 
 ## Logs or screenshots (optional)
 
 <!--
-Remove tokens, message content, and private account details before attaching anything.
-Omit raw bridge frames and request headers.
+Remove tokens, cookies, message content, and private account details before attaching.
 -->
