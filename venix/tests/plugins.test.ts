@@ -709,6 +709,101 @@ describe("read-all", () => {
     h.unload();
     expect(h.serverListButtons).toHaveLength(0);
   });
+
+  test("clears unread Notification Center badges, guild event badges, and unacked notification items", async () => {
+    const h = loadBuiltPlugin("read-all");
+    const btn = h.serverListButtons[0]!;
+
+    const meId = "300000000000000001";
+    const g1 = "100000000000000011";
+    const gBlocked = "100000000000000012";
+    const itemUnread = "900000000000000001";
+    const itemAcked = "900000000000000002";
+    const itemBlocked = "900000000000000003";
+
+    h.db.run("INSERT INTO meta (k, v) VALUES (?, ?)", [
+      "domain.non_channel_read_states",
+      JSON.stringify({
+        entries: [
+          {
+            id: meId,
+            read_state_type: 2,
+            last_id: "999000000000000001",
+            ack_id: "888000000000000001",
+            mention_count: 0,
+            badge_count: 1,
+          },
+          {
+            id: g1,
+            read_state_type: 1,
+            last_id: "999000000000000002",
+            ack_id: "888000000000000002",
+            mention_count: 2,
+            badge_count: 0,
+          },
+          {
+            id: gBlocked,
+            read_state_type: 1,
+            last_id: "999000000000000003",
+            ack_id: "888000000000000003",
+            mention_count: 1,
+            badge_count: 0,
+          },
+          {
+            id: "100000000000000013",
+            read_state_type: 1,
+            last_id: "999000000000000004",
+            ack_id: "999000000000000004",
+            mention_count: 0,
+            badge_count: 0,
+          },
+        ],
+      }),
+    ]);
+
+    h.db.run("INSERT INTO meta (k, v) VALUES (?, ?)", [
+      "domain.notification_center",
+      JSON.stringify({
+        items: [
+          { id: itemUnread, acked: false, guild_id: g1 },
+          { id: itemAcked, acked: true, guild_id: g1 },
+          { id: itemBlocked, acked: false, guild_id: gBlocked },
+        ],
+      }),
+    ]);
+
+    h.setSetting("blacklistedGuildIds", gBlocked);
+
+    btn.options.onPress();
+    await Bun.sleep(15);
+
+    expect(h.apiCalls).toEqual([
+      {
+        method: "POST",
+        path: "/read-states/ack-bulk",
+        body: {
+          read_states: [
+            { channel_id: meId, message_id: "999000000000000001", read_state_type: 2 },
+            { channel_id: g1, message_id: "999000000000000002", read_state_type: 1 },
+          ],
+        },
+      },
+      {
+        method: "POST",
+        path: `/users/@me/notification-center/items/${itemUnread}/ack`,
+        body: {},
+      },
+    ]);
+    expect(h.toasts).toEqual([]);
+
+    h.apiCalls.length = 0;
+    h.setSetting("includeNotifications", false);
+    btn.options.onPress();
+    await Bun.sleep(15);
+    expect(h.apiCalls).toHaveLength(0);
+
+    h.unload();
+  });
 });
 
 describe("favorite-emoji-first", () => {

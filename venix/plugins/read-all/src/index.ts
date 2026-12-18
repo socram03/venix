@@ -4,6 +4,9 @@ const ACK_BATCH_SIZE = 100;
 const ACK_CONCURRENCY = 3;
 const MAX_RATE_LIMIT_RETRIES = 4;
 const MAX_RETRY_WAIT_MS = 10_000;
+const READ_STATE_CHANNEL = 0;
+const READ_STATE_GUILD_EVENT = 1;
+const READ_STATE_NOTIFICATION_CENTER = 2;
 
 interface UnreadRow {
   channel_id: string | null;
@@ -14,6 +17,27 @@ interface UnreadRow {
 interface GuildSettingsRow {
   guild_id: string | null;
   v: string | null;
+}
+
+interface MetaRow {
+  k: string | null;
+  v: string | null;
+}
+
+interface NonChannelReadStateEntry {
+  id?: string | number | null;
+  read_state_type?: number;
+  last_id?: string | number | null;
+  ack_id?: string | number | null;
+  ack_fallback?: string | number | null;
+  mention_count?: number;
+  badge_count?: number;
+}
+
+interface NotificationCenterItem {
+  id?: string | number | null;
+  acked?: boolean;
+  guild_id?: string | number | null;
 }
 
 interface GuildSettingsPayload {
@@ -55,11 +79,23 @@ SELECT
 FROM user_guild_settings
 `;
 
+const META_NOTIFICATIONS_SQL = `
+SELECT k, CAST(v AS TEXT) AS v
+FROM meta
+WHERE k IN ('domain.non_channel_read_states', 'domain.notification_center')
+`;
+
 const settings = phoenix.settings.define({
   includeMuted: {
     type: "switch",
     title: "Include muted servers & channels",
     description: "Mark channels in muted servers and muted channels as read too",
+    default: true,
+  },
+  includeNotifications: {
+    type: "switch",
+    title: "Include notifications & events",
+    description: "Also clear unread Notification Center badges and server event badges",
     default: true,
   },
   includeDms: {
@@ -102,20 +138,29 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
-async function postAckBatch(
-  chunk: { channel_id: string; message_id: string; read_state_type: number }[],
+function pickSnowflake(...values: (string | number | null | undefined)[]): string | null {
+  for (const value of values) {
+    if (value == null) continue;
+    const text = String(value);
+    if (/^\d+$/.test(text) && text !== "0") return text;
+  }
+  return null;
+}
+
+async function postWithRetry(
+  path: string,
+  body: object | string | undefined,
+  allowNotFound = false,
 ): Promise<void> {
   for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
-    const res = await phoenix.discord.post("/read-states/ack-bulk", {
-      read_states: chunk,
-    });
-    if (res.ok) return;
+    const res = await phoenix.discord.post(path, body);
+    if (res.ok || (allowNotFound && res.status === 404)) return;
     if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
       let waitMs = 1500;
       try {
-        const body = res.json<{ retry_after?: number }>();
-        if (typeof body?.retry_after === "number" && Number.isFinite(body.retry_after)) {
-          waitMs = Math.ceil(body.retry_after * 1000) + 100;
+        const parsed = res.json<{ retry_after?: number }>();
+        if (typeof parsed?.retry_after === "number" && Number.isFinite(parsed.retry_after)) {
+          waitMs = Math.ceil(parsed.retry_after * 1000) + 100;
         }
       } catch {
         // default wait
@@ -142,7 +187,21 @@ async function sendBatchesFast(
       while (next < chunks.length) {
         const idx = next;
         next += 1;
-        await postAckBatch(chunks[idx]!);
+        await postWithRetry("/read-states/ack-bulk", { read_states: chunks[idx]! });
+      }
+    }),
+  );
+}
+
+async function ackNotificationCenterItems(itemIds: string[]): Promise<void> {
+  let next = 0;
+  const workers = Math.min(ACK_CONCURRENCY, itemIds.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (next < itemIds.length) {
+        const idx = next;
+        next += 1;
+        await postWithRetry(`/users/@me/notification-center/items/${itemIds[idx]!}/ack`, {}, true);
       }
     }),
   );
@@ -183,21 +242,27 @@ async function markAllRead(): Promise<void> {
     }
 
     const ackItems: { channel_id: string; message_id: string; read_state_type: number }[] = [];
-    const seenChannels = new Set<string>();
+    const seenReadStates = new Set<string>();
+    const notificationItemIds: string[] = [];
+    const seenNotificationItems = new Set<string>();
 
     for (const row of unread) {
-      const channelId = row.channel_id ? String(row.channel_id) : null;
-      const messageId = row.message_id ? String(row.message_id) : null;
+      const channelId = pickSnowflake(row.channel_id);
+      const messageId = pickSnowflake(row.message_id);
       const guildId = row.guild_id ? String(row.guild_id) : null;
-      if (!channelId || !messageId || seenChannels.has(channelId)) continue;
-      if (!/^\d+$/.test(channelId) || !/^\d+$/.test(messageId) || messageId === "0") continue;
+      const key = `${READ_STATE_CHANNEL}:${channelId}`;
+      if (!channelId || !messageId || seenReadStates.has(key)) continue;
 
       if (!guildId) {
         if (!settings.includeDms) {
           continue;
         }
-        seenChannels.add(channelId);
-        ackItems.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
+        seenReadStates.add(key);
+        ackItems.push({
+          channel_id: channelId,
+          message_id: messageId,
+          read_state_type: READ_STATE_CHANNEL,
+        });
         continue;
       }
 
@@ -208,15 +273,74 @@ async function markAllRead(): Promise<void> {
         continue;
       }
 
-      seenChannels.add(channelId);
-      ackItems.push({ channel_id: channelId, message_id: messageId, read_state_type: 0 });
+      seenReadStates.add(key);
+      ackItems.push({
+        channel_id: channelId,
+        message_id: messageId,
+        read_state_type: READ_STATE_CHANNEL,
+      });
     }
 
-    if (ackItems.length === 0) {
+    if (settings.includeNotifications) {
+      const metaRows = await phoenix.stores.sql<MetaRow>(META_NOTIFICATIONS_SQL);
+      for (const row of metaRows) {
+        if (!row.k || !row.v) continue;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(row.v) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+
+        if (row.k === "domain.non_channel_read_states" && Array.isArray(parsed.entries)) {
+          for (const raw of parsed.entries) {
+            if (!raw || typeof raw !== "object") continue;
+            const entry = raw as NonChannelReadStateEntry;
+            const type = entry.read_state_type;
+            if (type !== READ_STATE_GUILD_EVENT && type !== READ_STATE_NOTIFICATION_CENTER) {
+              continue;
+            }
+            const hasBadge = (entry.badge_count ?? 0) > 0 || (entry.mention_count ?? 0) > 0;
+            if (!hasBadge) continue;
+            const id = pickSnowflake(entry.id);
+            const messageId = pickSnowflake(entry.last_id, entry.ack_fallback, entry.ack_id);
+            if (!id || !messageId) continue;
+            if (type === READ_STATE_GUILD_EVENT && (blacklist.has(id) || mutedGuilds.has(id))) {
+              continue;
+            }
+            const key = `${type}:${id}`;
+            if (seenReadStates.has(key)) continue;
+            seenReadStates.add(key);
+            ackItems.push({ channel_id: id, message_id: messageId, read_state_type: type });
+          }
+        } else if (row.k === "domain.notification_center" && Array.isArray(parsed.items)) {
+          for (const raw of parsed.items) {
+            if (!raw || typeof raw !== "object") continue;
+            const item = raw as NotificationCenterItem;
+            if (item.acked !== false) continue;
+            const id = pickSnowflake(item.id);
+            if (!id || seenNotificationItems.has(id)) continue;
+            const guildId = pickSnowflake(item.guild_id);
+            if (guildId && (blacklist.has(guildId) || mutedGuilds.has(guildId))) {
+              continue;
+            }
+            seenNotificationItems.add(id);
+            notificationItemIds.push(id);
+          }
+        }
+      }
+    }
+
+    if (ackItems.length === 0 && notificationItemIds.length === 0) {
       return;
     }
 
-    await sendBatchesFast(ackItems);
+    if (ackItems.length > 0) {
+      await sendBatchesFast(ackItems);
+    }
+    if (notificationItemIds.length > 0) {
+      await ackNotificationCenterItems(notificationItemIds);
+    }
   } catch (err) {
     const reason = formatError(err);
     phoenix.log.warn(`read-all: failed to mark as read: ${reason}`);
