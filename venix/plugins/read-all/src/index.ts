@@ -54,20 +54,37 @@ const UNREAD_SQL = `
 SELECT
   json_extract(CAST(c.v AS TEXT), '$.id') AS channel_id,
   json_extract(CAST(c.v AS TEXT), '$.guild_id') AS guild_id,
-  coalesce(
-    json_extract(CAST(c.v AS TEXT), '$.last_message_id'),
-    json_extract(CAST(r.v AS TEXT), '$.last_message_id'),
-    json_extract(CAST(r.v AS TEXT), '$.ack_message_id')
-  ) AS message_id
+  CASE
+    WHEN CAST(coalesce(json_extract(CAST(c.v AS TEXT), '$.last_message_id'), '0') AS INTEGER)
+      >= CAST(coalesce(json_extract(CAST(r.v AS TEXT), '$.last_message_id'), '0') AS INTEGER)
+    THEN coalesce(
+      json_extract(CAST(c.v AS TEXT), '$.last_message_id'),
+      json_extract(CAST(r.v AS TEXT), '$.last_message_id'),
+      json_extract(CAST(r.v AS TEXT), '$.ack_message_id')
+    )
+    ELSE json_extract(CAST(r.v AS TEXT), '$.last_message_id')
+  END AS message_id
 FROM channels c
-JOIN read_states r ON r.k = substr(c.k, -20)
+LEFT JOIN read_states r ON r.k = substr(c.k, -20)
+LEFT JOIN guilds g ON g.k = substr(c.k, 1, 20)
 LEFT JOIN channel_access a ON a.k = c.k
 WHERE
   coalesce(json_extract(CAST(c.v AS TEXT), '$.type'), 0) NOT IN (4, 14)
   AND coalesce(json_extract(CAST(a.v AS TEXT), '$[4]'), 1) != 0
   AND (
-    CAST(json_extract(CAST(c.v AS TEXT), '$.last_message_id') AS INTEGER)
-      > CAST(coalesce(json_extract(CAST(r.v AS TEXT), '$.ack_message_id'), '0') AS INTEGER)
+    max(
+      CAST(coalesce(json_extract(CAST(c.v AS TEXT), '$.last_message_id'), '0') AS INTEGER),
+      CAST(coalesce(json_extract(CAST(r.v AS TEXT), '$.last_message_id'), '0') AS INTEGER)
+    ) > CAST(
+      coalesce(
+        json_extract(CAST(r.v AS TEXT), '$.ack_message_id'),
+        CASE
+          WHEN json_extract(CAST(c.v AS TEXT), '$.guild_id') IS NOT NULL
+          THEN max(0, coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - 1420070400000) * 4194304
+          ELSE 0
+        END
+      ) AS INTEGER
+    )
     OR coalesce(json_extract(CAST(r.v AS TEXT), '$.mention_count'), 0) > 0
   )
 `;

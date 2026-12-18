@@ -804,6 +804,60 @@ describe("read-all", () => {
 
     h.unload();
   });
+
+  test("includes never-opened channels without a read_states row and read_states ahead of cached channel last_message_id", async () => {
+    const h = loadBuiltPlugin("read-all");
+    const btn = h.serverListButtons[0]!;
+
+    const g1 = "100000000000000021";
+    const joinedAtMs = 1700000000000;
+    const joinedSnowflake = (BigInt(joinedAtMs - 1420070400000) << 22n).toString();
+    const newerThanJoin = (BigInt(joinedSnowflake) + 5000n).toString();
+    const olderThanJoin = (BigInt(joinedSnowflake) - 5000n).toString();
+
+    const chNeverOpenedNew = "200000000000000021";
+    const chNeverOpenedOld = "200000000000000022";
+    const chLaggingCache = "200000000000000023";
+
+    h.db.run("INSERT INTO guilds (k, v) VALUES (?, ?)", [
+      pad(g1),
+      JSON.stringify({ id: g1, joined_at_ms: joinedAtMs }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g1)}:${pad(chNeverOpenedNew)}`,
+      JSON.stringify({ id: chNeverOpenedNew, guild_id: g1, last_message_id: newerThanJoin }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g1)}:${pad(chNeverOpenedOld)}`,
+      JSON.stringify({ id: chNeverOpenedOld, guild_id: g1, last_message_id: olderThanJoin }),
+    ]);
+    h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+      `${pad(g1)}:${pad(chLaggingCache)}`,
+      JSON.stringify({ id: chLaggingCache, guild_id: g1, last_message_id: "100" }),
+    ]);
+    h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+      pad(chLaggingCache),
+      JSON.stringify({ ack_message_id: "100", last_message_id: "250", mention_count: 0 }),
+    ]);
+
+    btn.options.onPress();
+    await Bun.sleep(15);
+
+    expect(h.apiCalls).toEqual([
+      {
+        method: "POST",
+        path: "/read-states/ack-bulk",
+        body: {
+          read_states: [
+            { channel_id: chNeverOpenedNew, message_id: newerThanJoin, read_state_type: 0 },
+            { channel_id: chLaggingCache, message_id: "250", read_state_type: 0 },
+          ],
+        },
+      },
+    ]);
+
+    h.unload();
+  });
 });
 
 describe("favorite-emoji-first", () => {
