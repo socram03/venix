@@ -139,10 +139,42 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
 /// Desktop starts with it and its switcher rewrites it. `desktop.main_account`
 /// in `device_prefs.json` is read only without one, since Desktop leaves it
 /// naming an account it no longer runs, such as one whose token is gone.
-/// Desktop on Windows moves `session.json` into `%APPDATA%\DiscordPhoenix`
-/// and keeps it in the data root on a run that can't, so the newer copy wins.
+/// Desktop on Windows moves `session.json` into `%APPDATA%\DiscordPhoenix` or
+/// `%APPDATA%\<channel>\phoenix` (for `<Channel>-PhoenixData` installs) and
+/// keeps it in the data root on a run that can't, so the newer copy wins.
 #[must_use]
 pub fn front_account(files: &Path) -> Option<String> {
+   let mut roaming = Vec::new();
+   if let Some(dir) = env::var_os("LIBDISCORD_ROAMING_DIR").filter(|dir| !dir.is_empty()) {
+      roaming.push(PathBuf::from(dir));
+   } else if cfg!(windows)
+      && let Some(appdata) = env::var_os("APPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from)
+   {
+      if let Some(channel_dir) = windows_channel_roaming(files, &appdata) {
+         roaming.push(channel_dir);
+      }
+      roaming.push(appdata.join("DiscordPhoenix"));
+   }
+   front_account_in(files, &roaming)
+}
+
+fn windows_channel_roaming(files: &Path, appdata: &Path) -> Option<PathBuf> {
+   let name = files.file_name()?.to_str()?;
+   let channel = name.strip_suffix("-PhoenixData").or_else(|| {
+      name
+         .eq_ignore_ascii_case("phoenix")
+         .then(|| files.parent()?.file_name()?.to_str())
+         .flatten()
+   })?;
+   if channel.is_empty() {
+      return None;
+   }
+   Some(appdata.join(channel.to_ascii_lowercase()).join("phoenix"))
+}
+
+fn front_account_in(files: &Path, roaming: &[PathBuf]) -> Option<String> {
    #[derive(serde::Deserialize)]
    struct Session {
       user_id: String,
@@ -154,19 +186,8 @@ pub fn front_account(files: &Path) -> Option<String> {
       main_account: Option<String>,
    }
 
-   let roaming = env::var_os("LIBDISCORD_ROAMING_DIR")
-      .filter(|dir| !dir.is_empty())
-      .map(PathBuf::from)
-      .or_else(|| {
-         cfg!(windows)
-            .then(|| env::var_os("APPDATA"))
-            .flatten()
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
-      });
-   let session = [Some(files.to_path_buf()), roaming]
-      .into_iter()
-      .flatten()
+   let session = std::iter::once(files)
+      .chain(roaming.iter().map(PathBuf::as_path))
       .filter_map(|dir| {
          let path = dir.join("session.json");
          let written = fs::metadata(&path).ok()?.modified().ok()?;
@@ -394,5 +415,31 @@ mod tests {
       .unwrap();
       assert_eq!(database(&files).unwrap(), front);
       fs::remove_dir_all(&files).unwrap();
+   }
+
+   #[test]
+   fn windows_channel_roaming_resolves_phoenix_data_session() {
+      let root = std::env::temp_dir().join(format!("phoenix-roaming-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&root);
+      let files = root.join("Local").join("Discord-PhoenixData");
+      let appdata = root.join("Roaming");
+      let roaming = windows_channel_roaming(&files, &appdata).unwrap();
+      assert_eq!(roaming, appdata.join("discord").join("phoenix"));
+      fs::create_dir_all(&files).unwrap();
+      fs::create_dir_all(&roaming).unwrap();
+      fs::write(roaming.join("session.json"), r#"{"user_id":"42"}"#).unwrap();
+      assert_eq!(front_account_in(&files, &[roaming]).as_deref(), Some("42"));
+      assert_eq!(
+         windows_channel_roaming(
+            &root.join("Local").join("DiscordCanary").join("phoenix"),
+            &appdata
+         ),
+         Some(appdata.join("discordcanary").join("phoenix"))
+      );
+      assert_eq!(
+         windows_channel_roaming(&root.join("Local").join("DiscordPhoenix"), &appdata),
+         None
+      );
+      fs::remove_dir_all(&root).unwrap();
    }
 }

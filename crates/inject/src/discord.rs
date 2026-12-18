@@ -535,6 +535,10 @@ mod tests {
       assert_eq!(crate::channel::root(&new), Some(canary.as_path()));
       assert_eq!(saved_path(&new), canary);
       assert_eq!(data_dir(&local, &new), canary.join("phoenix"));
+      let phoenix_data = local.join("DiscordCanary-PhoenixData");
+      fs::create_dir_all(&phoenix_data).unwrap();
+      assert_eq!(data_dir(&local, &new), phoenix_data);
+      fs::remove_dir_all(&phoenix_data).unwrap();
       assert_eq!(
          data_dir(&local, &local.join(r"DiscordPhoenix\app")),
          local.join("DiscordPhoenix")

@@ -34,6 +34,19 @@ pub fn root(build: &Path) -> Option<&Path> {
 }
 
 /// Phoenix's data folder for `build`, the parent of Sunbird's home.
+///
+/// Newer Windows channel builds store Phoenix data in a sibling
+/// `<root>-PhoenixData` directory (e.g. `%LOCALAPPDATA%\Discord-PhoenixData`);
+/// older channel builds used `<root>\phoenix`. Prefer `<root>-PhoenixData`
+/// when it exists so Sunbird shares Phoenix's actual `store/`.
 pub fn data_dir(build: &Path) -> Option<PathBuf> {
-   root(build).map(|root| root.join("phoenix"))
+   let root = root(build)?;
+   let mut sibling = root.as_os_str().to_os_string();
+   sibling.push("-PhoenixData");
+   let phoenix_data = PathBuf::from(sibling);
+   if phoenix_data.is_dir() {
+      Some(phoenix_data)
+   } else {
+      Some(root.join("phoenix"))
+   }
 }

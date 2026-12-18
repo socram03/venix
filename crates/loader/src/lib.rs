@@ -262,9 +262,14 @@ fn home() -> PathBuf {
    {
       // Sits directly under Phoenix's data folder so its parent matches the
       // `store/<account>/cache.sqlite` root.
-      env::current_exe()
-         .ok()
-         .and_then(|exe| channel::data_dir(exe.parent()?))
+      env::var_os("LIBDISCORD_DATA_DIR")
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from)
+         .or_else(|| {
+            env::current_exe()
+               .ok()
+               .and_then(|exe| channel::data_dir(exe.parent()?))
+         })
          .unwrap_or_else(|| {
             env::var_os("LOCALAPPDATA")
                .filter(|dir| !dir.is_empty())
