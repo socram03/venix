@@ -365,7 +365,7 @@ fn direct_placements(
 ) -> BTreeMap<usize, bool> {
    let isa = ix.isa;
    let sret = isa.sret();
-   let sp = isa.sp();
+   let ret = isa.ret();
    let mut placements = BTreeMap::<usize, bool>::new();
    for caller in new.flat_callers().iter() {
       let steps = caller.steps();
@@ -376,51 +376,70 @@ fn direct_placements(
          if callee != new.start && !stubs.contains(&callee) {
             continue;
          }
-         let Some(start) = steps[..at].iter().rev().take(6).find_map(|prev| {
+         // Return slot passed in `sret`: `[frame + start]` (arm64 uses `sp`,
+         // Win64 often uses `rbp` or `rsp`).
+         let Some((frame, start)) = steps[..at].iter().rev().take(6).find_map(|prev| {
             match prev.op {
-               Op::Offset { reg, base, offset } if reg == sret && base == sp => Some(offset),
+               Op::Offset { reg, base, offset } if reg == sret => Some((base, offset)),
                _ => None,
             }
          }) else {
             continue;
          };
-         for (idx, after) in steps.iter().enumerate().skip(at + 1).take(8) {
+         // Registers currently pointing at byte 0 of the constructed `Clickable`
+         // (`new` returns `sret` in `ret`, and Win64 callers also reload `[frame + start]`).
+         let mut aliases: u32 = 1u32 << ret;
+         for (idx, after) in steps.iter().enumerate().skip(at + 1).take(12) {
             if matches!(after.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_)) {
                break;
             }
-            let Op::Store {
-               value,
-               base,
-               offset,
-               size: 1,
-            } = after.op
-            else {
-               continue;
-            };
-            if base != sp {
-               continue;
-            }
-            let Some(field) = offset
-               .checked_sub(start)
-               .and_then(|diff| usize::try_from(diff).ok())
-               .filter(|&field| field > 0x100 && unset.contains(&field))
-            else {
-               continue;
-            };
-            let resolved = match value {
-               _ if isa.is_zero(value) => Some(0u64),
-               Value::Imm(v) => Some(v),
-               Value::Reg(held) => {
-                  steps[at + 1..idx].iter().rev().find_map(|prev| {
-                     match prev.op {
-                        Op::Imm { reg, value } if reg == held => Some(value),
-                        _ => None,
-                     }
-                  })
+            match after.op {
+               Op::Offset { reg, base, offset } if base == frame && offset == start => {
+                  aliases |= 1u32 << reg;
+                  continue;
                },
-            };
-            let is_side = resolved.is_some_and(|v| v <= 3);
-            *placements.entry(field).or_default() |= is_side;
+               Op::Move { dst, src } if aliases & (1u32 << src) != 0 => {
+                  aliases |= 1u32 << dst;
+                  continue;
+               },
+               Op::Store {
+                  value,
+                  base,
+                  offset,
+                  size: 1,
+               } => {
+                  let field = if aliases & (1u32 << base) != 0 {
+                     usize::try_from(offset).ok()
+                  } else if base == frame {
+                     offset
+                        .checked_sub(start)
+                        .and_then(|diff| usize::try_from(diff).ok())
+                  } else {
+                     None
+                  };
+                  if let Some(field) = field.filter(|&f| f > 0x100 && unset.contains(&f)) {
+                     let resolved = match value {
+                        _ if isa.is_zero(value) => Some(0u64),
+                        Value::Imm(v) => Some(v),
+                        Value::Reg(held) => {
+                           steps[at + 1..idx].iter().rev().find_map(|prev| {
+                              match prev.op {
+                                 Op::Imm { reg, value } if reg == held => Some(value),
+                                 _ => None,
+                              }
+                           })
+                        },
+                     };
+                     let is_side = resolved.is_some_and(|v| v <= 3);
+                     *placements.entry(field).or_default() |= is_side;
+                  }
+               },
+               _ => {},
+            }
+            aliases &= !after.writes;
+            if after.writes & (1u32 << frame) != 0 {
+               break;
+            }
          }
       }
    }
