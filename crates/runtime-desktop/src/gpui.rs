@@ -313,7 +313,6 @@ pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
 
-#[cfg(arm64_desktop)]
 impl RawAnyElement {
    pub const fn zeroed() -> Self {
       Self([0; layout::ANY_ELEMENT])
