@@ -34,7 +34,7 @@ use crate::{
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
 
 /// GPUI's `Svg` element builders.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SvgBuilders {
    /// `svg()`: `(sret, &caller_location) -> Svg`.
    pub new:       usize,
@@ -54,13 +54,6 @@ pub struct SvgBuilders {
 /// and `into_any` the last call writing the function's own return slot. A
 /// style setter on the way loads the style box from the `Svg` it takes.
 pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
-   /// How many calls after `path` a style setter comes.
-   const SETTERS: usize = 6;
-   const HEAD: usize = 16;
-   let isa = ix.isa;
-   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
    let mut draws = ix
       .text(BUNDLED_SVG)
       .into_iter()
@@ -68,7 +61,37 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .filter_map(|(site, _)| Some((ix.function(site)?, site)))
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
-   let (func, load) = one("bundled SVG draw", &draws)?;
+   if draws.is_empty() {
+      return Err("bundled SVG draw matched 0 times".to_owned());
+   }
+   let mut matched = Vec::new();
+   let mut first_err = None;
+   for (func, load) in draws {
+      match svg_builders_in(ix, func, load) {
+         Ok(svg) => {
+            if !matched.contains(&svg) {
+               matched.push(svg);
+            }
+         },
+         Err(err) => {
+            first_err.get_or_insert(err);
+         },
+      }
+   }
+   if matched.is_empty() {
+      return Err(first_err.unwrap_or_else(|| "bundled SVG draw matched 0 times".to_owned()));
+   }
+   one("bundled SVG draw", &matched)
+}
+
+fn svg_builders_in(ix: &Index<'_>, func: Func<'_>, load: usize) -> Found<SvgBuilders> {
+   /// How many calls after `path` a style setter comes.
+   const SETTERS: usize = 6;
+   const HEAD: usize = 16;
+   let isa = ix.isa;
+   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
    // so a stub can be the first call after the path load.
    let steps = func.flat_steps();
@@ -92,26 +115,33 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .into_iter()
       .any(|builder| ix.outlined(builder, 12).is_some())
    {
-      return Err(format!("Svg builders resolved to an outlined stub: {new:#x}, {path:#x}"));
+      return Err(format!(
+         "Svg builders resolved to an outlined stub: {new:#x}, {path:#x}"
+      ));
    }
    let style_box = after
       .iter()
       .skip(1)
       .take(SETTERS)
       .find_map(|&setter| {
-         ix.func(setter).ok()?.flat_steps().iter().take(HEAD).find_map(|step| {
-            match step.op {
-               Op::Load {
-                  base,
-                  offset,
-                  size: 8,
-                  ..
-               } if (base == first || base == second) && (0x100..0x800).contains(&offset) => {
-                  usize::try_from(offset).ok()
-               },
-               _ => None,
-            }
-         })
+         ix.func(setter)
+            .ok()?
+            .flat_steps()
+            .iter()
+            .take(HEAD)
+            .find_map(|step| {
+               match step.op {
+                  Op::Load {
+                     base,
+                     offset,
+                     size: 8,
+                     ..
+                  } if (base == first || base == second) && (0x100..0x800).contains(&offset) => {
+                     usize::try_from(offset).ok()
+                  },
+                  _ => None,
+               }
+            })
       })
       .ok_or("Svg style box not found")?;
    // ELF arm64 builds call it from an outlined stub, and ELF builds place
@@ -171,7 +201,7 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
       path
          .iter()
-         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
+         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:".contains(byte))
          .then_some(())
    };
    let mut slots = ix

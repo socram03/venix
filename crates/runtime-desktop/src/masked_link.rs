@@ -14,7 +14,7 @@ use std::sync::{
 
 use phoenix_hook::image::Image;
 
-type TrustCheckFn = unsafe extern "C" fn(usize, usize, usize) -> u8;
+type TrustCheckFn = unsafe extern "C" fn(usize, usize, usize, usize) -> u8;
 
 struct Holder {
    id:       u64,
@@ -98,22 +98,32 @@ pub fn unload(plugin: &str) {
    update_holders(|holders| holders.retain(|entry| entry.plugin != plugin));
 }
 
-unsafe extern "C" fn domain_detour(client: usize, ptr: usize, len: usize) -> u8 {
+unsafe extern "C" fn domain_detour(
+   client: usize,
+   ptr: usize,
+   len: usize,
+   extra: usize,
+) -> u8 {
    if TRUST_DOMAIN.load(Ordering::Acquire) {
       return 1;
    }
    let orig = *ORIG_DOMAIN.get().expect("detour only runs once ORIG_DOMAIN is set");
-   // SAFETY: forwards Discord's own arguments verbatim.
-   unsafe { orig(client, ptr, len) }
+   // SAFETY: forwards Discord's own register arguments verbatim.
+   unsafe { orig(client, ptr, len, extra) }
 }
 
-unsafe extern "C" fn protocol_detour(client: usize, ptr: usize, len: usize) -> u8 {
+unsafe extern "C" fn protocol_detour(
+   client: usize,
+   ptr: usize,
+   len: usize,
+   extra: usize,
+) -> u8 {
    if TRUST_PROTOCOL.load(Ordering::Acquire) {
       return 1;
    }
    let orig = *ORIG_PROTOCOL
       .get()
       .expect("detour only runs once ORIG_PROTOCOL is set");
-   // SAFETY: forwards Discord's own arguments verbatim.
-   unsafe { orig(client, ptr, len) }
+   // SAFETY: forwards Discord's own register arguments verbatim.
+   unsafe { orig(client, ptr, len, extra) }
 }

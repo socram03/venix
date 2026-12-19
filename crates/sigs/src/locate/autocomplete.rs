@@ -53,6 +53,8 @@ pub struct EmojiFields {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
    pub build:      usize,
+   /// Total integer argument slots including return slot (12 or 14 on x64, 11 on arm64).
+   pub args:       usize,
    pub state_size: usize,
    pub none:       u32,
    pub trigger:    usize,
@@ -119,14 +121,13 @@ fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
-   let expected_arity = match ix.isa {
-      Isa::Aarch64 => 11,
-      Isa::X86_64 { .. } => 12,
-      Isa::Thumb2 => return Err("autocomplete: unsupported ISA".into()),
+   let args = match (ix.isa, crate::locate::stack_arity(ix, &func)) {
+      (Isa::Aarch64, Some(11)) => 11,
+      (Isa::X86_64 { .. }, Some(12)) => 12,
+      (Isa::X86_64 { .. }, Some(13 | 14)) => 14,
+      (Isa::Thumb2, _) => return Err("autocomplete: unsupported ISA".into()),
+      _ => return Err("autocomplete builder argument count changed".into()),
    };
-   if crate::locate::stack_arity(ix, &func) != Some(expected_arity) {
-      return Err("autocomplete builder argument count changed".into());
-   }
    let out_reg = match ix.isa {
       Isa::Aarch64 => 8,
       Isa::X86_64 { .. } => ix.isa.arg(0).ok_or("no return slot")?,
@@ -188,6 +189,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let emoji = emoji_fields(ix, &steps, item_size);
    Ok(Autocomplete {
       build,
+      args,
       state_size,
       none: u32::try_from(none).map_err(|e| e.to_string())?,
       trigger,

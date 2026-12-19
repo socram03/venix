@@ -25,8 +25,18 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::gateway;
 use phoenix_sigs::locate::ready;
 
-/// The session's READY handler, a future's poll `fn(out, self, cx) -> out`.
-type HandlerFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
+/// The session's READY handler, a future's poll `fn(out, self, cx, ..) -> out`.
+/// Forwards up to 8 arguments to match `ready::ready_source`'s arity bound.
+type HandlerFn = unsafe extern "C" fn(
+   *mut u8,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut u8;
 /// `serde_json::from_slice::<ReadySupplemental>`, `fn(out, ptr, len) -> out`.
 type SupplementalFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 /// The gateway frame's text accessor, `fn(&Arc<Frame>) -> &str`, a Rust-ABI
@@ -185,13 +195,22 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
    Some(at)
 }
 
-extern "C" fn handler_ready(out: *mut u8, this: usize, cx: usize, rest: usize) -> *mut u8 {
+extern "C" fn handler_ready(
+   out: *mut u8,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> *mut u8 {
    // The jump is written just before `HANDLER` is set, all before Discord
    // runs.
    let original = *HANDLER.wait();
    let outer = IN_HANDLER.replace(true);
    // SAFETY: the trampoline runs the original poll with Phoenix's arguments.
-   let polled = unsafe { original(out, this, cx, rest) };
+   let polled = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7) };
    IN_HANDLER.set(outer);
    polled
 }

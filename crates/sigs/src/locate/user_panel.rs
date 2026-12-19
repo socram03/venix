@@ -120,6 +120,35 @@ const SETUP: usize = 8;
 /// The most arguments the runtime's detour forwards.
 pub const MOST_ARGS: usize = 8;
 
+/// Registers holding the address of a frame local at each step, tracked across
+/// calls so callee-saved aliases (`lea rsi, [rbp+off]; ...; mov rdx, rsi`) stay
+/// recognized.
+fn track_frame_locals(isa: Isa, steps: &[Step], frames: &[Option<Reg>]) -> Vec<u32> {
+   let mut local_regs = vec![0_u32; steps.len()];
+   let mut mask = 0_u32;
+   for (at, step) in steps.iter().enumerate() {
+      local_regs[at] = mask;
+      if flow::calls(step) {
+         mask &= !isa.caller_saved();
+         continue;
+      }
+      let sets = match step.op {
+         Op::Offset { reg, base, .. }
+            if frames.contains(&Some(base)) || (mask & (1_u32 << base)) != 0 =>
+         {
+            Some(reg)
+         },
+         Op::Move { dst, src } if (mask & (1_u32 << src)) != 0 => Some(dst),
+         _ => None,
+      };
+      mask &= !step.writes;
+      if let Some(reg) = sets {
+         mask |= 1_u32 << reg;
+      }
+   }
+   local_regs
+}
+
 /// The one call that takes the render's return slot and two of the render's
 /// locals, the stack `Div` and the `Rc`, as its arguments, set up by the steps
 /// just before it.
@@ -179,24 +208,37 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          }
       }
    };
-   let sites = steps
-      .iter()
-      .enumerate()
-      .filter(|&(at, call)| {
-         let setup = setup(at);
-         matches!(call.op, Op::Call(_))
-            && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
-            && held[at]
-            && local(setup, div_reg)
-            && local(setup, rc_reg)
-      })
-      .filter_map(|(_, call)| {
-         match call.op {
-            Op::Call(target) => Some((call.at, target)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
+   let local_regs = track_frame_locals(isa, steps, &frames);
+   let collect_sites = |allow_alias: bool| {
+      steps
+         .iter()
+         .enumerate()
+         .filter(|&(at, call)| {
+            let setup = setup(at);
+            let has = |reg: Reg| {
+               local(setup, reg)
+                  || (allow_alias
+                     && last_write(setup, reg).is_some()
+                     && (local_regs[at] & (1_u32 << reg)) != 0)
+            };
+            matches!(call.op, Op::Call(_))
+               && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
+               && held[at]
+               && has(div_reg)
+               && has(rc_reg)
+         })
+         .filter_map(|(_, call)| {
+            match call.op {
+               Op::Call(target) => Some((call.at, target)),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>()
+   };
+   let mut sites = collect_sites(false);
+   if sites.is_empty() {
+      sites = collect_sites(true);
+   }
    match sites[..] {
       [site] => Ok(site),
       _ => Err(format!("{} wrap calls, not 1", sites.len())),

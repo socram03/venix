@@ -310,10 +310,12 @@ pub struct BuiltinCode {
    pub collect:      Callee,
    /// `convert(out, state, entry, intl, intl_vtable) -> Command`.
    pub convert:      Callee,
-   /// `matcher(out, state, channel, text, len, intl, intl_vtable) ->
+   /// `matcher(out, state, channel, text, len, [extra_u64, extra_u8,] intl, intl_vtable) ->
    /// Option<Matched>`, `Matched` being the command, the section's `String`,
    /// a flag byte, then the `&str` after the name.
    pub matcher:      Callee,
+   /// How many arguments `matcher` takes (7 through 2.0.101652, 9 from 2.0.101989).
+   pub matcher_args: usize,
    /// `by_id(out, state, channel, id, len, intl, intl_vtable) ->
    /// Option<Command>` for a `-{kind}` id.
    pub by_id:        Callee,
@@ -353,10 +355,21 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
          ![collect.start, matcher.func].contains(&func.start) && !collected.contains(&func.start)
       })
       .one("built-in command by id")?;
+   let matcher_arity = reached_arity(ix, &ix.func(matcher.func)?);
+   let matcher_args = match matcher_arity {
+      None => 7,
+      Some(arity) if arity <= 7 => 7,
+      Some(9) => 9,
+      Some(arity) => {
+         return Err(format!(
+            "the built-in command matcher at {:#x} takes {arity} arguments, not 7 or 9",
+            matcher.func
+         ));
+      },
+   };
    for (func, most, what) in [
       (collect.start, 2, "collect"),
       (convert.start, 5, "convert"),
-      (matcher.func, 7, "matcher"),
       (by_id.start, 7, "lookup by id"),
    ] {
       at_most(ix, func, most, what)?;
@@ -365,6 +378,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
       collect: Callee::of(ix, &collect),
       convert: Callee::of(ix, &convert),
       matcher,
+      matcher_args,
       by_id: Callee::of(ix, &by_id),
       command_size,
       id_at,

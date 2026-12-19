@@ -25,8 +25,19 @@ const MAX_CODE_GUARDS: [u64; 2] = [10_000, 10_001];
 pub fn highlight_codeblock(ix: &Index<'_>) -> Found<usize> {
    let funcs = ix.source(HIGHLIGHT_RS);
    let starts: BTreeSet<usize> = funcs.iter().map(|func| func.start).collect();
-   let candidates: Vec<usize> = funcs
-      .iter()
+   // Newer builds drop panic references from `highlight_codeblock` itself while
+   // keeping them in the ANSI wrapper it calls, so check both source functions
+   // and their direct callers.
+   let mut pool = BTreeSet::new();
+   for func in funcs.iter() {
+      pool.insert(func.start);
+      for caller in func.callers() {
+         pool.insert(caller.start);
+      }
+   }
+   let candidates: Vec<usize> = pool
+      .into_iter()
+      .filter_map(|start| ix.func(start).ok())
       .filter(|func| {
          let calls_sibling = func
             .calls()

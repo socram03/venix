@@ -507,8 +507,7 @@ struct GpuiSymbols {
    div_push_any:     Option<DivPushAnyFn>,
    str_into_any:     Option<StrIntoAnyFn>,
    text_block:       TextBlockFn,
-   switch_new:       SwitchNewFn,
-   switch_into_div:  SwitchIntoDivFn,
+   switch_fns:       Option<(SwitchNewFn, SwitchIntoDivFn)>,
    button_new:       ButtonNewFn,
    action_row:       ActionRowFn,
    alloc_or_oom:     AllocOrOomFn,
@@ -1181,8 +1180,19 @@ pub fn located() -> bool {
    SYMBOLS.get().is_some()
 }
 
+fn wrap_switch_builders(
+   sw: phoenix_sigs::locate::gpui::SwitchBuilders,
+) -> Result<phoenix_sigs::locate::gpui::SwitchBuilders, &'static str> {
+   Ok(phoenix_sigs::locate::gpui::SwitchBuilders {
+      switch_new: sret_wrap(sw.switch_new)?,
+      switch_into_div: sret_wrap(sw.switch_into_div)?,
+      ..sw
+   })
+}
+
 /// Resolves Discord's native GPUI / Mana widget builders from unique string
 /// anchors. Safe to call from `DllMain` (`prepare()`).
+#[expect(clippy::too_many_lines, reason = "locates and wraps each GPUI builder symbol")]
 pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
    if SYMBOLS.get().is_some() {
       return true;
@@ -1200,8 +1210,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
          div_into_any: sret_wrap(gpui.div_into_any)?,
          str_into_any: gpui.str_into_any.map(sret_wrap).transpose()?,
          text_block: sret_wrap(gpui.text_block)?,
-         switch_new: sret_wrap(gpui.switch_new)?,
-         switch_into_div: sret_wrap(gpui.switch_into_div)?,
+         switch: gpui.switch.map(wrap_switch_builders).transpose()?,
          button_new: sret_wrap(gpui.button_new)?,
          action_row: sret_wrap(gpui.action_row)?,
          ..gpui
@@ -1237,8 +1246,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
          div_push_any,
          str_into_any,
          text_block,
-         switch_new,
-         switch_into_div,
+         switch,
          button_new,
          action_row,
          alloc_or_oom,
@@ -1272,8 +1280,12 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
          str_into_any:     str_into_any
             .map(|addr| std::mem::transmute::<usize, StrIntoAnyFn>(addr)),
          text_block:       std::mem::transmute::<usize, TextBlockFn>(text_block),
-         switch_new:       std::mem::transmute::<usize, SwitchNewFn>(switch_new),
-         switch_into_div:  std::mem::transmute::<usize, SwitchIntoDivFn>(switch_into_div),
+         switch_fns:       switch.map(|sw| {
+            (
+               std::mem::transmute::<usize, SwitchNewFn>(sw.switch_new),
+               std::mem::transmute::<usize, SwitchIntoDivFn>(sw.switch_into_div),
+            )
+         }),
          button_new:       std::mem::transmute::<usize, ButtonNewFn>(button_new),
          action_row:       std::mem::transmute::<usize, ActionRowFn>(action_row),
          alloc_or_oom:     std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
@@ -1283,9 +1295,10 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
       }
    };
    let _ = SYMBOLS.set(symbols);
+   let switch_addr = switch.map(|sw| sw.switch_new);
    log::info!(
       "desktop gpui: resolved native Mana builders (div={div_new:#x}, style={div_style_mut:#x}, \
-       switch={switch_new:#x}, button={button_new:#x}, row={action_row:#x}, \
+       switch={switch_addr:#x?}, button={button_new:#x}, row={action_row:#x}, \
        push_any={div_push_any:#x?}, str_any={str_into_any:#x?})"
    );
    log::info!("desktop gpui: {found_layout:x?}");
@@ -1625,7 +1638,7 @@ impl Builder {
       checked: bool,
       action: Action,
    ) -> RawDiv {
-      let rc_ptr = rc_u64(self.sym, register_action(action));
+      let action_id = register_action(action);
       new_switch(
          self.sym,
          id,
@@ -1633,7 +1646,7 @@ impl Builder {
          description,
          checked,
          &raw const SWITCH_FN_VTBL,
-         rc_ptr,
+         action_id,
       )
    }
 
@@ -2047,7 +2060,6 @@ pub fn build_raw_switch(
    action_id: u64,
 ) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   let rc_ptr = alloc_rc_u64(action_id)?;
    Some(new_switch(
       sym,
       id,
@@ -2055,27 +2067,197 @@ pub fn build_raw_switch(
       description,
       checked,
       vtbl,
-      rc_ptr,
+      action_id,
    ))
 }
 
+#[derive(Clone, Copy)]
+struct FallbackSwitchEntry {
+   vtbl:      usize,
+   action_id: u64,
+   next:      bool,
+}
+
+const MAX_FALLBACK_SWITCHES: usize = 512;
+static FALLBACK_SWITCHES: LazyLock<Mutex<HashMap<u64, FallbackSwitchEntry>>> =
+   LazyLock::new(Mutex::default);
+static FALLBACK_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::zst(fallback_switch_press as *const c_void);
+
+fn register_fallback_switch(vtbl: *const RcFnVtbl, action_id: u64, next: bool) -> u64 {
+   use std::hash::{
+      DefaultHasher,
+      Hash,
+      Hasher,
+   };
+   let mut hasher = DefaultHasher::new();
+   (vtbl as usize).hash(&mut hasher);
+   action_id.hash(&mut hasher);
+   next.hash(&mut hasher);
+   let key = hasher.finish() | 1;
+   let mut map = FALLBACK_SWITCHES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+   if map.len() >= MAX_FALLBACK_SWITCHES && !map.contains_key(&key) {
+      map.clear();
+   }
+   map.insert(key, FallbackSwitchEntry {
+      vtbl: vtbl as usize,
+      action_id,
+      next,
+   });
+   key
+}
+
+unsafe fn fallback_switch_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   type SwitchCallFn = unsafe fn(*const u64, u8, *mut c_void, *mut c_void);
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI passes the live `&mut App` to mouse-down listeners.
+      let _ = unsafe { crate::modal::stop_propagation(app) };
+      let key = data.addr() as u64;
+      let entry = FALLBACK_SWITCHES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&key)
+         .copied();
+      let Some(entry) = entry else { return };
+      // SAFETY: `entry.vtbl` is a static `RcFnVtbl` whose `call` slot is
+      // `unsafe fn(*const u64, u8, *mut c_void, *mut c_void)`.
+      unsafe {
+         let vtbl = &*(entry.vtbl as *const RcFnVtbl);
+         let call: SwitchCallFn = std::mem::transmute(vtbl.call);
+         call(
+            &raw const entry.action_id,
+            u8::from(entry.next),
+            window.cast_mut(),
+            app.cast(),
+         );
+      }
+   });
+}
+
+/// Native GPUI toggle-pill row used on builds where Discord replaced Mana's
+/// standalone `Switch` component with `SwitchIndicator`.
+fn fallback_switch_row(
+   sym: &'static GpuiSymbols,
+   label: &str,
+   description: Option<&str>,
+   checked: bool,
+   vtbl: *const RcFnVtbl,
+   action_id: u64,
+) -> RawDiv {
+   const ALIGN_CENTER: u8 = 4;
+   const JUSTIFY_BETWEEN: u8 = 7;
+   const JUSTIFY_END: u8 = 2;
+   const JUSTIFY_START: u8 = 1;
+   const SEMIBOLD: f32 = 500.0;
+
+   let b = Builder::new(sym);
+   let pal = crate::mana_theme::sunbird_palette();
+   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
+   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   let track_bg = if checked {
+      crate::mana_theme::color_to_hsla(pal.accent, None)
+   } else {
+      crate::mana_theme::color_to_hsla(pal.bg_surface, None)
+   };
+   let border_color = crate::mana_theme::color_to_hsla(pal.border, None);
+   let thumb_color = argb_to_hsla(0xFFFF_FFFF);
+
+   let mut text_col = b.v_stack(2.0);
+   b.style_div(&mut text_col, |s| {
+      if let Some(grow) = s.at.flex_grow {
+         s.float(grow, 1.0);
+      }
+      s.float(s.at.flex_shrink, 1.0);
+   });
+   if !label.is_empty()
+      && let Some(title) =
+         b.text_line_sized(label, text_color, gpui_px(14.0), gpui_px(20.0), Some(SEMIBOLD))
+   {
+      text_col = b.push_div(text_col, title);
+   }
+   if let Some(desc) = description
+      && !desc.is_empty()
+      && let Some(sub) = b.text_line_sized(desc, muted_color, gpui_px(12.0), gpui_px(16.0), None)
+   {
+      text_col = b.push_div(text_col, sub);
+   }
+
+   let mut thumb = b.raw_div();
+   b.style_div(&mut thumb, |s| {
+      s.length(s.at.size[0], gpui_px(18.0));
+      s.length(s.at.size[1], gpui_px(18.0));
+      s.lengths(&s.at.corner_radii, gpui_px(9.0));
+      s.solid_background(thumb_color);
+   });
+
+   let mut track = b.h_row_gap(gpui_px(0.0), false);
+   b.style_div(&mut track, |s| {
+      s.length(s.at.size[0], gpui_px(40.0));
+      s.length(s.at.size[1], gpui_px(24.0));
+      s.float(s.at.flex_shrink, 0.0);
+      s.lengths(&s.at.padding, gpui_px(3.0));
+      s.lengths(&s.at.corner_radii, gpui_px(12.0));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(
+         s.at.justify_content,
+         if checked { JUSTIFY_END } else { JUSTIFY_START },
+      );
+      s.solid_background(track_bg);
+      if !checked {
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.hsla(s.at.border_color, border_color);
+      }
+      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+   });
+   track = b.push_div(track, thumb);
+
+   let mut row = b.h_row_gap(gpui_px(12.0), false);
+   b.style_div(&mut row, |s| {
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_BETWEEN);
+      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+   });
+   if !label.is_empty() || description.is_some_and(|d| !d.is_empty()) {
+      row = b.push_div(row, text_col);
+   }
+   row = b.push_div(row, track);
+   let key = register_fallback_switch(vtbl, action_id, !checked);
+   let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
+   crate::modal::listen_mouse_down(&mut row, data, &FALLBACK_SWITCH_VTBL);
+   row
+}
+
 /// A native Mana `Switch` in its `Div`, with our `Rc<dyn Fn(bool)>`
-/// `on_change`.
+/// `on_change`, or a GPUI toggle pill when `Switch` was replaced.
 fn new_switch(
-   sym: &GpuiSymbols,
+   sym: &'static GpuiSymbols,
    id: &str,
    label: &str,
    description: Option<&str>,
    checked: bool,
    vtbl: *const RcFnVtbl,
-   rc_ptr: *mut RcInner,
+   action_id: u64,
 ) -> RawDiv {
-   let at = &sym.layout.switch;
+   let (Some((switch_new, switch_into_div)), Some(at)) = (sym.switch_fns, sym.layout.switch) else {
+      return fallback_switch_row(sym, label, description, checked, vtbl, action_id);
+   };
+   let rc_ptr = rc_u64(sym, action_id);
    let id_static = intern(id);
    let mut sw = RawSwitch::zeroed();
    // SAFETY: creates a native Mana `Switch` in a buffer that fits it.
    unsafe {
-      (sym.switch_new)(
+      switch_new(
          &raw mut sw,
          id_static.as_ptr(),
          id_static.len(),
@@ -2095,7 +2277,7 @@ fn new_switch(
 
    let mut out = RawDiv::zeroed();
    // SAFETY: moves the `Switch` into its `Div`.
-   unsafe { (sym.switch_into_div)(&raw mut out, &raw mut sw) };
+   unsafe { switch_into_div(&raw mut out, &raw mut sw) };
    out
 }
 

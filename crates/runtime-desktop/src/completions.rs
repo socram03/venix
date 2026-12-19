@@ -51,6 +51,23 @@ type BuildFn = unsafe extern "C" fn(
    Word,
    Word,
 ) -> *mut u8;
+#[cfg(x86_desktop)]
+type Build14Fn = unsafe extern "C" fn(
+   *mut u8,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+) -> *mut u8;
 
 /// Discord's emoji search keeps its first 20 matches (gbd95647), and plugin
 /// rows stop at as many.
@@ -95,6 +112,8 @@ struct FavoriteSet {
 static FOUND: OnceLock<Autocomplete> = OnceLock::new();
 #[cfg(x86_desktop)]
 static BUILD: OnceLock<BuildFn> = OnceLock::new();
+#[cfg(x86_desktop)]
+static BUILD_14: OnceLock<Build14Fn> = OnceLock::new();
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static ROWS: RwLock<Vec<Registration>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -118,24 +137,47 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          },
       };
       let target = found.build;
+      #[cfg(x86_desktop)]
+      let args = found.args;
       let _ = FOUND.set(found);
       #[cfg(x86_desktop)]
       {
-         // SAFETY: the x64 locator verifies the first argument is the return slot and
-         // exactly twelve integer words include it. The native C ABI forwards the
-         // Win64 shadow space and eight stack arguments, or the six SysV stack
-         // arguments, before inspecting out.
-         let Some(orig) = (unsafe {
-            crate::hook::<BuildFn>(
-               image,
-               target,
-               build as *const () as usize,
-               "autocomplete: hook failed",
-            )
-         }) else {
-            return;
-         };
-         let _ = BUILD.set(orig);
+         match args {
+            12 => {
+               // SAFETY: the x64 locator verifies the first argument is the return slot and
+               // twelve integer words include it.
+               let Some(orig) = (unsafe {
+                  crate::hook::<BuildFn>(
+                     image,
+                     target,
+                     build as *const () as usize,
+                     "autocomplete: hook failed",
+                  )
+               }) else {
+                  return;
+               };
+               let _ = BUILD.set(orig);
+            },
+            14 => {
+               // SAFETY: the x64 locator verifies the first argument is the return slot and
+               // up to fourteen integer words include it (2.0.101989+).
+               let Some(orig) = (unsafe {
+                  crate::hook::<Build14Fn>(
+                     image,
+                     target,
+                     build_14 as *const () as usize,
+                     "autocomplete: hook failed",
+                  )
+               }) else {
+                  return;
+               };
+               let _ = BUILD_14.set(orig);
+            },
+            _ => {
+               log::warn!("autocomplete: unsupported argument count {args}");
+               return;
+            },
+         }
       }
       #[cfg(arm64_desktop)]
       {
@@ -313,6 +355,31 @@ unsafe extern "C" fn build(
    let original = *BUILD.wait();
    // SAFETY: forwards Discord's arguments to the original builder.
    let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   // SAFETY: `out` is the state just populated by `original`.
+   unsafe { post_build(out) };
+   ret
+}
+
+#[cfg(x86_desktop)]
+unsafe extern "C" fn build_14(
+   out: *mut u8,
+   a1: Word,
+   a2: Word,
+   a3: Word,
+   a4: Word,
+   a5: Word,
+   a6: Word,
+   a7: Word,
+   a8: Word,
+   a9: Word,
+   a10: Word,
+   a11: Word,
+   a12: Word,
+   a13: Word,
+) -> *mut u8 {
+   let original = *BUILD_14.wait();
+   // SAFETY: forwards all 14 integer-slot arguments to the original builder.
+   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
    // SAFETY: `out` is the state just populated by `original`.
    unsafe { post_build(out) };
    ret

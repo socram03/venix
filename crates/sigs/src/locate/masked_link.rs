@@ -53,7 +53,11 @@ fn find_evaluator<'ix>(ix: &'ix Index<'ix>) -> Found<crate::index::Func<'ix>> {
    };
    let scoped = near().and(&ix.source("masked_links.rs"));
    if scoped.len() == 1 {
-      scoped.one("masked link evaluator")
+      return scoped.one("masked link evaluator");
+   }
+   let large_scoped = scoped.filter(|func| func.size() >= 0x200);
+   if large_scoped.len() == 1 {
+      large_scoped.one("masked link evaluator")
    } else {
       near().one("masked link evaluator")
    }
@@ -80,6 +84,9 @@ pub fn masked_links(ix: &Index<'_>) -> Found<MaskedLinks> {
       if Abi::plain(&[Ptr, Ptr, Scalar])
          .check(ix, "masked link trust check", callee)
          .is_ok()
+         || Abi::plain(&[Ptr, Ptr, Scalar, Ptr])
+            .check(ix, "masked link trust check", callee)
+            .is_ok()
       {
          candidates.push(callee);
       }

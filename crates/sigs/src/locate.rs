@@ -2223,7 +2223,7 @@ fn hands_on_to_platform(ix: &Index<'_>, func: &Func<'_>) -> bool {
    method && head[..call].iter().all(|step| step.writes & 1 << fonts == 0)
 }
 
-/// GPUI's Windows restart script.
+/// GPUI's Windows restart script (pre-2.0.101989, `ZED_RESTART_*` env vars).
 #[cfg(desktop_locators)]
 pub const WINDOWS_RESTART_SCRIPT: &str = r#"
             $pidToWaitFor = $env:ZED_RESTART_PID
@@ -2248,13 +2248,61 @@ pub const WINDOWS_RESTART_SCRIPT: &str = r#"
             }
             "#;
 
-/// Where [`WINDOWS_RESTART_SCRIPT`] sits, read from the image alone.
+/// GPUI's Windows restart script from 2.0.101989 (`GPUI_RESTART_*` env vars).
 #[cfg(desktop_locators)]
-pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
-   crate::one(
-      "Windows restart script",
-      &image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes()),
-   )
+pub const WINDOWS_GPUI_RESTART_SCRIPT: &str = r#"
+            $pidToWaitFor = $env:GPUI_RESTART_PID
+            $exePath = $env:GPUI_RESTART_EXECUTABLE
+            $argumentList = $env:GPUI_RESTART_ARGUMENTS
+
+            [Environment]::SetEnvironmentVariable("GPUI_RESTART_PID", $null)
+            [Environment]::SetEnvironmentVariable("GPUI_RESTART_EXECUTABLE", $null)
+            [Environment]::SetEnvironmentVariable("GPUI_RESTART_ARGUMENTS", $null)
+
+            while ($true) {
+                $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
+                if (-not $process) {
+                    if ([string]::IsNullOrEmpty($argumentList)) {
+                        Start-Process -FilePath $exePath
+                    } else {
+                        Start-Process -FilePath $exePath -ArgumentList $argumentList
+                    }
+                    break
+                }
+                Start-Sleep -Seconds 0.1
+            }
+            "#;
+
+/// Where GPUI's Windows restart script sits and which env var prefix it uses.
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RestartScript {
+   pub addr: usize,
+   pub len:  usize,
+   /// `true` when Discord uses `GPUI_RESTART_*` (2.0.101989+), `false` for `ZED_RESTART_*`.
+   pub gpui: bool,
+}
+
+/// Where [`WINDOWS_RESTART_SCRIPT`] or [`WINDOWS_GPUI_RESTART_SCRIPT`] sits,
+/// read from the image alone.
+#[cfg(desktop_locators)]
+pub fn windows_restart_script(image: &Image<'_>) -> Found<RestartScript> {
+   let zed = image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes());
+   if !zed.is_empty() {
+      let addr = crate::one("Windows restart script", &zed)?;
+      return Ok(RestartScript {
+         addr,
+         len: WINDOWS_RESTART_SCRIPT.len(),
+         gpui: false,
+      });
+   }
+   let gpui = image.find_data(WINDOWS_GPUI_RESTART_SCRIPT.as_bytes());
+   let addr = crate::one("Windows restart script", &gpui)?;
+   Ok(RestartScript {
+      addr,
+      len: WINDOWS_GPUI_RESTART_SCRIPT.len(),
+      gpui: true,
+   })
 }
 
 /// The `ClientAccessGate` read the runtime makes answer "no gate".

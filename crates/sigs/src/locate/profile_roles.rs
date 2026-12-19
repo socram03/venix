@@ -334,21 +334,27 @@ fn always_skip(ix: &Index<'_>, guard: &Step) -> Found<CodePatch> {
 /// the flag at the byte, select every role, and always select 2.
 fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    let list = label.callers().one("profile roles list")?;
-   let section = list.callers().one("profile roles section")?;
+   let sections = list.callers();
+   if sections.is_empty() {
+      return Err("profile roles section matched 0 times".into());
+   }
    let mut found = Vec::new();
-   for caller in section.callers().iter() {
-      let steps = caller.flat_steps();
-      let mut helper = None;
-      for (at, step) in steps.iter().enumerate() {
-         let Op::Call(target) = step.op else {
-            continue;
-         };
-         if target == section.start {
-            if let Some((from, shown)) = helper.take() {
-               found.push((shown, no_toggle(ix, &steps[from..at])));
+   for section in sections.iter() {
+      for caller in section.callers().iter() {
+         let steps = caller.flat_steps();
+         let mut helper = None;
+         for (at, step) in steps.iter().enumerate() {
+            let Op::Call(target) = step.op else {
+               continue;
+            };
+            if target == section.start {
+               if let Some((from, shown)) = helper.take() {
+                  found.push((shown, no_toggle(ix, &steps[from..at])));
+               }
+            } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func))
+            {
+               helper = Some((at, shown));
             }
-         } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func)) {
-            helper = Some((at, shown));
          }
       }
    }

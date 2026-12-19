@@ -160,7 +160,7 @@ pub struct ButtonLayout {
 pub struct GpuiLayout {
    pub style:  StyleOffsets,
    pub div:    DivLayout,
-   pub switch: SwitchLayout,
+   pub switch: Option<SwitchLayout>,
    pub button: ButtonLayout,
 }
 
@@ -1060,23 +1060,27 @@ fn style_bytes(ix: &Index<'_>, div_new: usize) -> Found<usize> {
 pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
    let div = div_layout(ix, gpui)?;
 
-   let (on_change, switch_size) =
-      handler_store(ix, gpui.switch_on_change).ok_or("Switch::on_change Rc store not found")?;
-   let switch_size = fits("Switch", switch_size, layout::SCRATCH_CAP)?;
-   let label = option_string_field(ix, gpui.switch_label).ok_or("Switch::label not found")?;
-   let description =
-      option_string_field(ix, gpui.switch_desc).ok_or("Switch::description not found")?;
-   if label.max(description) + 24 > switch_size || on_change + 16 > switch_size {
-      return Err("Switch fields sit past the Switch".to_owned());
-   }
-   check(ix, "Switch::new", gpui.switch_new, switch_size, &[
-      on_change,
-   ])?;
-   let switch = SwitchLayout {
-      size: switch_size,
-      label,
-      description,
-      on_change,
+   let switch = if let Some(sw) = gpui.switch {
+      let (on_change, switch_size) =
+         handler_store(ix, sw.switch_on_change).ok_or("Switch::on_change Rc store not found")?;
+      let switch_size = fits("Switch", switch_size, layout::SCRATCH_CAP)?;
+      let label = option_string_field(ix, sw.switch_label).ok_or("Switch::label not found")?;
+      let description =
+         option_string_field(ix, sw.switch_desc).ok_or("Switch::description not found")?;
+      if label.max(description) + 24 > switch_size || on_change + 16 > switch_size {
+         return Err("Switch fields sit past the Switch".to_owned());
+      }
+      check(ix, "Switch::new", sw.switch_new, switch_size, &[
+         on_change,
+      ])?;
+      Some(SwitchLayout {
+         size: switch_size,
+         label,
+         description,
+         on_change,
+      })
+   } else {
+      None
    };
 
    let (on_click, button_size) =

@@ -1014,8 +1014,13 @@ pub struct TargetMenu {
    /// step for all three menus and Linux one per menu, so the addresses
    /// repeat with the build.
    pub rows:  usize,
-   /// Which argument after the return slot holds the id.
+   /// Which argument after the return slot holds the id (or a pointer to the
+   /// options struct holding the id when [`Self::id_deref`] is `Some`).
    pub id_arg: usize,
+   /// Byte offset to dereference from `id_arg` when the menu takes an options
+   /// struct pointer (e.g. `user_menu` outer wrapper in 2.0.101989).
+   #[serde(default)]
+   pub id_deref: Option<usize>,
    /// `None` when the menu is built from the message menu's `MenuItem`s.
    pub items: Option<ItemMenu>,
 }
@@ -1260,10 +1265,15 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
                build,
                rows,
                id_arg: 0,
+               id_deref: None,
                items: None,
             })
          },
-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
+         Err(err) => {
+            item_menu(ix, build)
+               .or_else(|_| caller_options_menu(ix, build, item_size))
+               .map_err(|other| format!("{what} menu: {err}; {other}"))
+         },
       }
    };
    let menus = TargetMenus {
@@ -1330,6 +1340,7 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
       build,
       rows,
       id_arg,
+      id_deref: None,
       items: Some(ItemMenu {
          size,
          push,
@@ -1338,6 +1349,64 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
          select,
          action_tag,
       }),
+   })
+}
+
+/// From 2.0.101989 the user menu builder emits 0x28-byte descriptors that its
+/// sole caller converts into `Vec<MenuItem>` and passes to the rows step, while
+/// reading the target id from `[options + 8]` of an options pointer argument.
+#[cfg(desktop_locators)]
+fn caller_options_menu(ix: &Index<'_>, build: usize, item_size: usize) -> Found<TargetMenu> {
+   let caller = ix.func(build)?.callers().one("menu outer builder")?;
+   crate::locate::hookable(ix, caller.start)?;
+   if crate::locate::stack_arity(ix, &caller).is_some_and(|args| args > 8) {
+      return Err(format!("menu outer builder {:#x} takes more than 8 args", caller.start));
+   }
+   let rows = menu_rows(ix, caller.start, item_size)?;
+   let steps = caller.flat_steps();
+   let head = &steps[..steps.len().min(MENU_HEAD)];
+   let regs = regs_of(ix, head);
+   let sret_slots = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
+   let mut found = Vec::new();
+   for (at, step) in head.iter().enumerate() {
+      let Op::Load { reg, base, offset, size: 8 } = step.op else {
+         continue;
+      };
+      let Val::Stack(slot) = regs[at][usize::from(base)] else {
+         continue;
+      };
+      let Some(arg_idx) = crate::locate::stack_arg(ix, slot + offset) else {
+         continue;
+      };
+      let Some(id_arg) = arg_idx.checked_sub(sret_slots) else {
+         continue;
+      };
+      if id_arg > 6 {
+         continue;
+      }
+      let mut tests_tag = false;
+      let mut loads_id = false;
+      flow::follow(ix.isa, &head[at + 1..], reg, |next, holds| {
+         if matches!(next.op, Op::CmpMem { base, offset: 0, size: 1, value: 0 } if holds(base)) {
+            tests_tag = true;
+         }
+         if matches!(next.op, Op::Load { base, offset: 8, size: 8, .. } if holds(base)) {
+            loads_id = true;
+         }
+      });
+      if tests_tag && loads_id {
+         found.push(id_arg);
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   let id_arg = one("menu options argument", &found)?;
+   Ok(TargetMenu {
+      build: caller.start,
+      rows,
+      id_arg,
+      id_deref: Some(8),
+      items: None,
    })
 }
 

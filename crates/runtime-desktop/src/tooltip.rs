@@ -63,8 +63,18 @@ pub struct RichTooltip {
 }
 
 /// `fn(out: *mut RawAnyElement, args: *const RenderArgs) -> *mut RawAnyElement`.
-type RenderFn =
+type RenderFn2 =
    unsafe extern "C" fn(*mut RawAnyElement, *const RenderArgs) -> *mut RawAnyElement;
+
+/// `fn(out: *mut RawAnyElement, flag: usize, args: *const RenderArgs) -> *mut RawAnyElement`.
+type RenderFn3 =
+   unsafe extern "C" fn(*mut RawAnyElement, usize, *const RenderArgs) -> *mut RawAnyElement;
+
+#[derive(Clone, Copy)]
+enum OriginalRender {
+   Two(RenderFn2),
+   Three(RenderFn3),
+}
 
 #[repr(C)]
 struct RenderArgs {
@@ -74,11 +84,11 @@ struct RenderArgs {
 }
 
 struct HookState {
-   original:       RenderFn,
-   text_off:       usize,
-   custom_off:     usize,
-   rc_data:        usize,
-   vtbl:           RcFnVtbl,
+   original:   OriginalRender,
+   text_off:   usize,
+   custom_off: usize,
+   rc_data:    usize,
+   vtbl:       RcFnVtbl,
 }
 
 /// Invisible zero-width marker preceding the 16-bit rich tooltip id.
@@ -197,10 +207,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // allocation; Discord increments before calling and decrements right after).
    let rc_data = gpui::pinned_rc_u64(0) as usize;
    // SAFETY: runs before Discord's threads; `found.render` was entry-checked
-   // and ABI-verified as `fn(*mut RawAnyElement, *const RenderArgs)`.
-   let hooked = unsafe { image.hook_entry(found.render, render_detour as *const () as usize) };
-   let Some(original) = (unsafe { crate::typed::<RenderFn>(hooked, "rich tooltip") }) else {
-      return;
+   // and ABI-verified for either 2-arg or 3-arg `Tooltip::render`.
+   let original = match found.args_arg {
+      1 => {
+         let hooked = unsafe { image.hook_entry(found.render, render_detour_2 as *const () as usize) };
+         let Some(orig) = (unsafe { crate::typed::<RenderFn2>(hooked, "rich tooltip") }) else {
+            return;
+         };
+         OriginalRender::Two(orig)
+      },
+      2 => {
+         let hooked = unsafe { image.hook_entry(found.render, render_detour_3 as *const () as usize) };
+         let Some(orig) = (unsafe { crate::typed::<RenderFn3>(hooked, "rich tooltip") }) else {
+            return;
+         };
+         OriginalRender::Three(orig)
+      },
+      other => {
+         log::warn!("rich tooltip: unsupported args_arg {other}, skipping");
+         return;
+      },
    };
    let _ = HOOK.set(HookState {
       original,
@@ -211,8 +237,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    });
    INSTALLED.store(true, Ordering::Release);
    log::info!(
-      "rich tooltip: hooked @ {:#x}, text +{:#x}, custom_content +{:#x}",
+      "rich tooltip: hooked @ {:#x} (args_arg={}), text +{:#x}, custom_content +{:#x}",
       found.render,
+      found.args_arg,
       found.text,
       found.custom_content
    );
@@ -236,26 +263,16 @@ impl Drop for RestoreCustom {
    }
 }
 
-unsafe extern "C" fn render_detour(
-   out: *mut RawAnyElement,
-   args: *const RenderArgs,
-) -> *mut RawAnyElement {
-   let Some(hook) = HOOK.get() else {
-      return out;
-   };
+unsafe fn inject_custom(hook: &HookState, args: *const RenderArgs) -> Option<RestoreCustom> {
    if args.is_null() {
-      // SAFETY: forwarding unmodified arguments to the original render.
-      return unsafe { (hook.original)(out, args) };
+      return None;
    }
    // SAFETY: `args` is a valid `RenderArgs` passed by Mana's tooltip render wrapper.
    let tooltip = unsafe { (*args).tooltip };
    if tooltip.is_null() {
-      return unsafe { (hook.original)(out, args) };
+      return None;
    }
-   let rich_id = unsafe { read_rich_id(tooltip.add(hook.text_off)) };
-   let Some(id) = rich_id else {
-      return unsafe { (hook.original)(out, args) };
-   };
+   let id = unsafe { read_rich_id(tooltip.add(hook.text_off)) }?;
    // SAFETY: `custom_off` was located as the 16-byte `Option<Rc<dyn Fn>>` fat
    // pointer inside `Tooltip`; only mutate when currently `None` (null data).
    let slot = unsafe { tooltip.add(hook.custom_off) };
@@ -266,7 +283,7 @@ unsafe extern "C" fn render_detour(
    let mut data_bytes = [0u8; size_of::<usize>()];
    data_bytes.copy_from_slice(&saved[..size_of::<usize>()]);
    if usize::from_ne_bytes(data_bytes) != 0 {
-      return unsafe { (hook.original)(out, args) };
+      return None;
    }
    let prev_id = ACTIVE_ID.with(|cell| cell.replace(Some(id)));
    let vtbl_addr = (&raw const hook.vtbl) as usize;
@@ -276,15 +293,42 @@ unsafe extern "C" fn render_detour(
    unsafe {
       ptr::copy_nonoverlapping(injected.as_ptr(), slot, injected.len());
    }
-   let _guard = RestoreCustom {
+   Some(RestoreCustom {
       slot,
       saved,
       prev_id,
+   })
+}
+
+unsafe extern "C" fn render_detour_2(
+   out: *mut RawAnyElement,
+   args: *const RenderArgs,
+) -> *mut RawAnyElement {
+   let Some(hook) = HOOK.get() else {
+      return out;
    };
-   // SAFETY: calls Discord's original `Tooltip::render`, which synchronously
-   // invokes `build_custom_content` and wraps its `AnyElement` inside the native
-   // Mana tooltip bubble before returning.
-   unsafe { (hook.original)(out, args) }
+   let OriginalRender::Two(orig) = hook.original else {
+      return out;
+   };
+   let _guard = unsafe { inject_custom(hook, args) };
+   // SAFETY: calls Discord's original `Tooltip::render` with unmodified arguments.
+   unsafe { orig(out, args) }
+}
+
+unsafe extern "C" fn render_detour_3(
+   out: *mut RawAnyElement,
+   flag: usize,
+   args: *const RenderArgs,
+) -> *mut RawAnyElement {
+   let Some(hook) = HOOK.get() else {
+      return out;
+   };
+   let OriginalRender::Three(orig) = hook.original else {
+      return out;
+   };
+   let _guard = unsafe { inject_custom(hook, args) };
+   // SAFETY: calls Discord's original `Tooltip::render` with unmodified arguments.
+   unsafe { orig(out, flag, args) }
 }
 
 /// Reads the `SharedString` at `at` and extracts a Sunbird rich-tooltip id if

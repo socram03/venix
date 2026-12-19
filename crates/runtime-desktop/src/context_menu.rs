@@ -174,6 +174,8 @@ static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 /// Which argument after the return slot each builder takes its id in.
 static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ID_DEREF: [OnceLock<Option<usize>>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
@@ -911,6 +913,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       } {
          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
          let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
+         let _ = TARGET_ID_DEREF[kind_idx].set(menu.id_deref);
          let _ = TARGET_ORIG[kind_idx].set(build_fn);
          log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
       }
@@ -951,10 +954,32 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    else {
       return sret;
    };
-   let id = match TARGET_ID_ARG[KIND].get() {
+   let raw = match TARGET_ID_ARG[KIND].get() {
       Some(1) => a2 as u64,
       Some(2) => a3 as u64,
+      Some(3) => s0,
+      Some(4) => s1,
+      Some(5) => s2,
+      Some(6) => s3,
       _ => a1,
+   };
+   let id = match TARGET_ID_DEREF[KIND].get().copied().flatten() {
+      Some(off) => {
+         let Some(addr) = usize::try_from(raw).ok().and_then(|base| base.checked_add(off)) else {
+            // SAFETY: forwards all arguments verbatim to the original builder.
+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
+         };
+         let Some(bytes) = <crate::os::Os as crate::os::DesktopOs>::read_memory(addr, 8) else {
+            // SAFETY: forwards all arguments verbatim to the original builder.
+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
+         };
+         let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) else {
+            // SAFETY: forwards all arguments verbatim to the original builder.
+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
+         };
+         u64::from_ne_bytes(arr)
+      },
+      None => raw,
    };
    let target = match KIND {
       0 => Target::User(id),

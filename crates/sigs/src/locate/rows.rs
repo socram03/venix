@@ -894,7 +894,7 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
          .take_while(|step| step.writes & 1 << tag == 0)
          .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
          .map(|(_, some)| some)?;
-      let tested = steps.iter().any(|step| {
+      let mut tested = steps.iter().any(|step| {
          step.op
             == Op::CmpMem {
                base,
@@ -903,6 +903,29 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
                value: 0,
             }
       });
+      if !tested {
+         // 2.0.101989 tests the tag in a register (`test r12, r12` before its
+         // spill or `test r13, r13` after reloading `[frame+some]`).
+         let is_self_test = |step: &Step, reg: Reg| {
+            matches!(
+               step.op,
+               Op::Test { lhs, rhs: Value::Reg(rhs), size: 8 } if lhs == reg && rhs == reg
+            )
+         };
+         let tested_live = steps[tag_at + 1..]
+            .iter()
+            .take_while(|step| step.writes & 1 << tag == 0)
+            .any(|step| is_self_test(step, tag));
+         let tested_reloaded = steps.iter().enumerate().any(|(reload_at, step)| {
+            matches!(frame_slot(load(step)), Some((reg, off)) if off == some
+               && steps[reload_at + 1..]
+                  .iter()
+                  .take_while(|next| next.writes & 1 << reg == 0)
+                  .take(8)
+                  .any(|next| is_self_test(next, reg)))
+         });
+         tested = tested_live || tested_reloaded;
+      }
       (props == from && tested)
          .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
    })

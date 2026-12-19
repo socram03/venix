@@ -67,8 +67,17 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
       .max_by_key(|func| func.flat_callers().iter().count())
       .copied()
       .ok_or("message command runner has no callers")?;
-   // 101557 also runs reply from a second closure, so the menu's item picks
-   // between them.
+   let in_context_menu = |run: usize| {
+      let menus = ix.source("chat/context_menu.rs");
+      item_sites(ix, run)
+         .into_iter()
+         .filter(|(builder, _)| menus.iter().any(|m| m.start == builder.start))
+         .map(|(builder, _)| builder.start)
+         .collect::<Vec<_>>()
+   };
+   // 101557 also runs reply from a second closure, so the menu's item (or the
+   // `chat/context_menu.rs` builder when 2.0.101989 outlines item naming into
+   // a shared tail) picks between them.
    let callback = |via: usize, command, id: &[u8]| {
       let mut found = ix
          .func(via)?
@@ -78,7 +87,25 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
          .copied()
          .collect::<Vec<_>>();
       if found.len() > 1 {
-         found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
+         let by_id: Vec<_> = found
+            .iter()
+            .copied()
+            .filter(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)))
+            .collect();
+         if by_id.is_empty() {
+            let by_menu: Vec<_> = found
+               .iter()
+               .copied()
+               .filter(|func| {
+                  handler(ix, func).is_ok_and(|run| !in_context_menu(run).is_empty())
+               })
+               .collect();
+            if !by_menu.is_empty() {
+               found = by_menu;
+            }
+         } else {
+            found = by_id;
+         }
       }
       match found.as_slice() {
          [func] => Ok(*func),
@@ -92,18 +119,23 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
       ))
    };
    // 101557 inlines the shim, so each callback calls the runner itself.
-   let (reply, edit) = both(shim.start).or_else(|err| both(runner.start).map_err(|_| err))?;
+   let (reply, edit) = both(shim.start)
+      .or_else(|err| both(runner.start).map_err(|direct| format!("{err}; direct: {direct}")))?;
    let pane_type = pane_type(ix, &edit)?;
    if pane_type != self::pane_type(ix, &reply)? {
       return Err("reply and edit check different pane types".to_owned());
    }
    let (reply, edit) = (handler(ix, &reply)?, handler(ix, &edit)?);
    // The numbers are the enum's order, so the menu's own items confirm them.
-   for (id, handler) in [(&b"reply"[..], reply), (b"edit", edit)] {
-      if !menu_item_runs(ix, id, handler) {
+   // On 2.0.101989 where the builder delegates item naming to a shared tail,
+   // confirm both handlers come from the same `chat/context_menu.rs` builder.
+   let named_both = menu_item_runs(ix, b"reply", reply) && menu_item_runs(ix, b"edit", edit);
+   if !named_both {
+      let reply_menus = in_context_menu(reply);
+      let edit_menus = in_context_menu(edit);
+      if !reply_menus.iter().any(|m| edit_menus.contains(m)) {
          return Err(format!(
-            "the menu's {:?} item does not run {handler:#x}",
-            String::from_utf8_lossy(id)
+            "the menu's reply ({reply:#x}) and edit ({edit:#x}) items share no context_menu builder"
          ));
       }
    }

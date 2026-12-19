@@ -48,6 +48,17 @@ const GLUE: usize = 32;
 /// How far into a merged literal blob a function's other keys sit.
 const BLOB: usize = 0x400;
 
+/// Optional Mana `Switch` builders (absent on builds where `Switch` was replaced
+/// by `SwitchIndicator` / composite switch rows).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct SwitchBuilders {
+   pub switch_new:       usize,
+   pub switch_into_div:  usize,
+   pub switch_label:     usize,
+   pub switch_desc:      usize,
+   pub switch_on_change: usize,
+}
+
 /// Discord's own GPUI and Mana builders the settings page calls.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gpui {
@@ -63,16 +74,11 @@ pub struct Gpui {
    pub div_push_any:     Option<usize>,
    pub str_into_any:     Option<usize>,
    pub text_block:       usize,
-   pub switch_new:       usize,
-   pub switch_into_div:  usize,
+   pub switch:           Option<SwitchBuilders>,
    pub button_new:       usize,
    pub action_row:       usize,
    pub alloc_or_oom:     usize,
-   /// Discord's `Switch` label, description and `on_change` setters, and a
-   /// `Button::on_click`, which the layouts are read from.
-   pub switch_label:     usize,
-   pub switch_desc:      usize,
-   pub switch_on_change: usize,
+   /// `Button::on_click`, which the button layout is read from.
    pub button_on_click:  usize,
 }
 
@@ -250,14 +256,7 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    let (logs, logs_anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
    let (caller_loc, div_new, div_flex, div_flex_col) = div_builders(ix, &logs)?;
 
-   let SwitchRow {
-      switch_new,
-      switch_label,
-      switch_desc,
-      switch_on_change,
-      switch_into_div,
-      alloc_or_oom,
-   } = first_switch_row(ix)?;
+   let switch_row = first_switch_row(ix).ok();
 
    let after_btn = logs
       .calls_at()
@@ -279,15 +278,21 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .ok_or("ActionRow no longer calls div_new and flex first")?
       + 1;
    let action_row = after_btn[row_at];
-   let alloc = ix.func(alloc_or_oom)?;
-   let alloc_calls = alloc.calls();
+   let alloc_meta = switch_row
+      .as_ref()
+      .and_then(|row| {
+         let alloc = ix.func(row.alloc_or_oom).ok()?;
+         Some((row.alloc_or_oom, alloc.size(), alloc.calls()))
+      });
    // macOS arm64 2233 boxes the handler through an outlined stub that jumps
    // to a byte-identical copy of `alloc_or_oom`.
    let allocates = |callee: usize| {
-      callee == alloc_or_oom
-         || ix
-            .func(callee)
-            .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
+      alloc_meta.as_ref().is_some_and(|(addr, size, calls)| {
+         callee == *addr
+            || ix
+               .func(callee)
+               .is_ok_and(|func| func.size() == *size && func.calls() == *calls)
+      })
    };
    // 2.0.101557 boxes the click handler through an `Rc::new` that no longer
    // calls `alloc_or_oom`, so the handler's store is what's left to find.
@@ -310,6 +315,10 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
             })
       })
       .ok_or("Button::on_click not found before ActionRow")?;
+   let alloc_or_oom = match &switch_row {
+      Some(row) => row.alloc_or_oom,
+      None => alloc_or_oom(ix, button_on_click)?,
+   };
    // The logs row goes into `div_child_div`, other rows into
    // `into_any_element`, so the callee most `ActionRow` calls lead into wins.
    // macOS 2.0.100825 reaches the row through outlined stubs, and the
@@ -453,8 +462,19 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
    Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
    Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
-   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", switch_new)?;
-   Abi::sret(&[Ptr]).check(ix, "Switch into Div", switch_into_div)?;
+   let switch = if let Some(row) = switch_row {
+      Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", row.switch_new)?;
+      Abi::sret(&[Ptr]).check(ix, "Switch into Div", row.switch_into_div)?;
+      Some(SwitchBuilders {
+         switch_new:       row.switch_new,
+         switch_into_div:  row.switch_into_div,
+         switch_label:     row.switch_label,
+         switch_desc:      row.switch_desc,
+         switch_on_change: row.switch_on_change,
+      })
+   } else {
+      None
+   };
    Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "Button::new", button_new)?;
    Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "action row", action_row)?;
    Abi::plain(&[Scalar, Scalar]).check(ix, "alloc_or_oom", alloc_or_oom)?;
@@ -477,14 +497,10 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       div_push_any,
       str_into_any,
       text_block,
-      switch_new,
-      switch_into_div,
+      switch,
       button_new,
       action_row,
       alloc_or_oom,
-      switch_label,
-      switch_desc,
-      switch_on_change,
       button_on_click,
    })
 }

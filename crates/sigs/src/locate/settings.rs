@@ -354,9 +354,10 @@ pub enum SectionArgs {
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
 
-   let func = ix
-      .literal(b"privacy-loading")
-      .one("settings page loading ids load")?;
+   let func = [b"privacy-loading".as_slice(), b"accessibility-loading", b"overlay-loading"]
+      .into_iter()
+      .find_map(|needle| ix.literal(needle).one("settings page loading ids load").ok())
+      .ok_or_else(|| "settings page loading ids load matched 0 times".to_owned())?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
@@ -1084,8 +1085,13 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
          .iter()
          .any(|step| matches!(step.op, Op::Load { offset: at, size: 1, .. } if at == offset))
    };
-   let stores =
+   let stores_direct =
       |step: &Step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset);
+   let stores_or_helper = |step: &Step| {
+      stores_direct(step)
+         || matches!(step.op, Op::Call(callee)
+            if ix.func(callee).is_ok_and(|helper| helper.steps().iter().any(stores_direct)))
+   };
    let found = ix
       .source("settings/user/host/load.rs")
       .into_iter()
@@ -1099,7 +1105,9 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
                .filter(|&(_, callee)| callee == handler.start)
                .any(|(site, _)| {
                   let call = steps.partition_point(|step| step.at < site);
-                  steps[call.saturating_sub(REACH)..call].iter().any(stores)
+                  steps[call.saturating_sub(REACH)..call]
+                     .iter()
+                     .any(stores_or_helper)
                })
          });
          setters.count() >= SETTERS
@@ -1124,9 +1132,10 @@ pub struct PageSelect {
 /// Discord's page setter and the select its callers gate it on.
 ///
 /// The setter is the one caller of the page-changed handler (`changed`) that
-/// stores its second argument into its first at the page offset and that a
-/// select gates. The select is the last call before a call of the setter,
-/// followed by a compare and a branch.
+/// stores its second argument into its first at the page offset (directly or
+/// through a small helper in 2.0.101989+) and that a select gates. The select
+/// is the last call before a call of the setter, followed by a compare and a
+/// branch.
 pub fn settings_page_select(
    ix: &Index<'_>,
    page_offset: usize,
@@ -1142,15 +1151,27 @@ pub fn settings_page_select(
       ix.isa.arg(0).ok_or("no state register")?,
       ix.isa.arg(1).ok_or("no page register")?,
    );
+   let stores_page = |steps: &[Step], limit: usize| {
+      steps.iter().take(limit).any(|step| {
+         matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
+            if value == page && base == state && at == offset)
+      })
+   };
    let mut setters = ix
       .func(changed)?
       .callers()
       .iter()
       .filter(|func| {
-         func.flat_steps().iter().take(HEAD).any(|step| {
-            matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
-               if value == page && base == state && at == offset)
-         })
+         let flat = func.flat_steps();
+         stores_page(&flat, HEAD)
+            || flat.iter().take(HEAD).any(|step| {
+               matches!(step.op, Op::Call(callee)
+                  if ix.func(callee).is_ok_and(|helper| {
+                     helper.steps().iter().any(|s| {
+                        matches!(s.op, Op::Store { offset: at, size: 1, .. } if at == offset)
+                     })
+                  }))
+            })
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
@@ -1620,9 +1641,12 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// `0xFFFFFFFF` as the niche encoding of `Ok(())`.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
-   const REPEATS: usize = 50;
+   const HIGH_REPEATS: usize = 50;
+   const LOW_REPEATS: usize = 25;
+   const ABI: Abi = Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr]);
 
-   let mut found = Vec::new();
+   let mut high = Vec::new();
+   let mut low = Vec::new();
    for source in ["ops/settings.rs", "ops/settings/edits.rs"] {
       for func in ix.source(source) {
          if func.callers().len() < CALLERS {
@@ -1632,16 +1656,19 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
          for (_, callee) in func.calls_at() {
             *counts.entry(callee).or_default() += 1;
          }
-         if counts.values().copied().max().unwrap_or(0) >= REPEATS {
-            found.push(func.start);
+         let max = counts.values().copied().max().unwrap_or(0);
+         if max >= HIGH_REPEATS {
+            high.push(func.start);
+         } else if max >= LOW_REPEATS && ABI.check(ix, "user settings setter", func.start).is_ok() {
+            low.push(func.start);
          }
       }
    }
+   let mut found = if high.is_empty() { low } else { high };
    found.sort_unstable();
    found.dedup();
    let setter = one("user settings setter", &found)?;
-   Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
-      .check(ix, "user settings setter", setter)?;
+   ABI.check(ix, "user settings setter", setter)?;
    Ok(setter)
 }
 

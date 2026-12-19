@@ -21,6 +21,7 @@ use phoenix_hook::{
    image::Image,
 };
 use phoenix_sigs::locate::{
+   WINDOWS_GPUI_RESTART_SCRIPT,
    WINDOWS_RESTART_SCRIPT,
    windows_restart_script,
 };
@@ -33,6 +34,27 @@ $exePath = $env:ZED_RESTART_EXECUTABLE
 $arguments = $env:ZED_RESTART_ARGUMENTS
 foreach ($name in 'PID','EXECUTABLE','ARGUMENTS') {
     Remove-Item "Env:ZED_RESTART_$name" -ErrorAction SilentlyContinue
+}
+$launcher = $env:SUNBIRD_RESTART_EXE
+if ($launcher -and (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+    $exePath = $launcher
+    $arguments = "$env:SUNBIRD_RESTART_ARGS $arguments"
+}
+while (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {
+    Start-Sleep -Seconds 0.1
+}
+$opts = @{}
+if ($arguments) { $opts.ArgumentList = $arguments }
+Start-Process -FilePath $exePath @opts
+"#;
+
+/// Same restart script for 2.0.101989+, where GPUI renamed `ZED_RESTART_*` to
+/// `GPUI_RESTART_*`.
+const GPUI_RESTART_SCRIPT: &str = r#"$oldPid = $env:GPUI_RESTART_PID
+$exePath = $env:GPUI_RESTART_EXECUTABLE
+$arguments = $env:GPUI_RESTART_ARGUMENTS
+foreach ($name in 'PID','EXECUTABLE','ARGUMENTS') {
+    Remove-Item "Env:GPUI_RESTART_$name" -ErrorAction SilentlyContinue
 }
 $launcher = $env:SUNBIRD_RESTART_EXE
 if ($launcher -and (Test-Path -LiteralPath $launcher -PathType Leaf)) {
@@ -78,10 +100,10 @@ pub fn install(image: &Image<'static>) {
 }
 
 fn redirect_script(image: &Image<'static>) {
-   let addr = match crate::located::get("locate::windows_restart_script", || {
+   let found = match crate::located::get("locate::windows_restart_script", || {
       windows_restart_script(image)
    }) {
-      Ok(addr) => addr,
+      Ok(found) => found,
       Err(err) => {
          log::warn!("could not redirect Discord restart: {err}");
          return;
@@ -89,13 +111,23 @@ fn redirect_script(image: &Image<'static>) {
    };
    const {
       assert!(RESTART_SCRIPT.len() <= WINDOWS_RESTART_SCRIPT.len());
+      assert!(GPUI_RESTART_SCRIPT.len() <= WINDOWS_GPUI_RESTART_SCRIPT.len());
+   }
+   let replacement = if found.gpui {
+      GPUI_RESTART_SCRIPT
+   } else {
+      RESTART_SCRIPT
+   };
+   if replacement.len() > found.len {
+      log::warn!("could not redirect Discord restart: replacement exceeds original script");
+      return;
    }
    // GPUI passes the script as a Rust string slice, so keep its original
    // length.
-   let mut script = [b' '; WINDOWS_RESTART_SCRIPT.len()];
-   script[..RESTART_SCRIPT.len()].copy_from_slice(RESTART_SCRIPT.as_bytes());
+   let mut script = vec![b' '; found.len];
+   script[..replacement.len()].copy_from_slice(replacement.as_bytes());
    // SAFETY: the locator matched the script and Discord has yet to start.
-   if let Err(err) = unsafe { image.write_code(addr, &script) } {
+   if let Err(err) = unsafe { image.write_code(found.addr, &script) } {
       log::warn!("could not redirect Discord restart: {err}");
    }
 }

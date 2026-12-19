@@ -79,6 +79,17 @@ const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+type Matcher9Fn = unsafe extern "C" fn(
+   *mut u8,
+   Word,
+   Word,
+   *const u8,
+   usize,
+   Word,
+   Word,
+   Word,
+   Word,
+) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
@@ -145,6 +156,7 @@ static IDS_FIT: AtomicU8 = AtomicU8::new(UNSURE);
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static MATCHER: OnceLock<LookupFn> = OnceLock::new();
+static MATCHER_9: OnceLock<Matcher9Fn> = OnceLock::new();
 static BY_ID: OnceLock<LookupFn> = OnceLock::new();
 static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
 static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
@@ -520,11 +532,16 @@ unsafe fn hook_runs(
    lookup: BuiltinLookup,
    analytics: Callee,
 ) -> bool {
+   let matcher_hooked = match code.matcher_args {
+      7 => unsafe { hook!(image, code.matcher => matcher, &MATCHER) },
+      9 => unsafe { hook!(image, code.matcher => matcher_9, &MATCHER_9) },
+      _ => false,
+   };
    // SAFETY: forwarded from the caller.
    let hooked = unsafe {
       [
          hook!(image, code.collect => collect, &COLLECT),
-         hook!(image, code.matcher => matcher, &MATCHER),
+         matcher_hooked,
          hook!(image, code.by_id => by_id, &BY_ID),
          hook!(image, submit => submit_detour, &SUBMIT),
          hook!(image, run.execute => execute, &EXECUTE),
@@ -1356,18 +1373,21 @@ unsafe fn text_at<'a>(text: *const u8, len: usize) -> Option<&'a str> {
    std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
 }
 
-/// Matches the composer's text to a plugin command, so it shows its options,
-/// and asks for fresh suggestions as an option is typed.
-unsafe extern "C" fn matcher(
+/// Attempts to match `text` to a plugin command and write the matched result
+/// into `out`. Returns `true` when matched.
+///
+/// # Safety
+///
+/// `out` holds a whole match and `text`/`len`, `state`, `intl`, `intl_vtable`
+/// are a matcher call's.
+unsafe fn try_match_plugin(
    out: *mut u8,
    state: Word,
-   channel: Word,
    text: *const u8,
    len: usize,
    intl: Word,
    intl_vtable: Word,
-) -> *mut u8 {
-   let orig = orig(&MATCHER);
+) -> bool {
    // SAFETY: the composer's text, `len` bytes.
    let typed = unsafe { text_at(text, len) };
    let found = std::panic::catch_unwind(|| {
@@ -1389,8 +1409,7 @@ unsafe extern "C" fn matcher(
       Some((located, entry, command, rest, section))
    });
    let Ok(Some((located, entry, command, rest, section))) = found else {
-      // SAFETY: forwards the matcher's arguments.
-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
+      return false;
    };
    let tail = located.code.command_size;
    // SAFETY: `out` holds a whole match: the command, the section's `String`
@@ -1404,7 +1423,49 @@ unsafe extern "C" fn matcher(
       write_word(out, tail + 4 * WORD, rest.as_ptr() as usize);
       write_word(out, tail + 5 * WORD, rest.len());
    }
-   out
+   true
+}
+
+/// Matches the composer's text to a plugin command, so it shows its options,
+/// and asks for fresh suggestions as an option is typed.
+unsafe extern "C" fn matcher(
+   out: *mut u8,
+   state: Word,
+   channel: Word,
+   text: *const u8,
+   len: usize,
+   intl: Word,
+   intl_vtable: Word,
+) -> *mut u8 {
+   let orig = orig(&MATCHER);
+   // SAFETY: forwarded from the matcher detour.
+   if unsafe { try_match_plugin(out, state, text, len, intl, intl_vtable) } {
+      return out;
+   }
+   // SAFETY: forwards the matcher's arguments.
+   unsafe { orig(out, state, channel, text, len, intl, intl_vtable) }
+}
+
+/// 9-argument matcher variant introduced in 2.0.101989: two extra eligibility
+/// words sit before `(intl, intl_vtable)`.
+unsafe extern "C" fn matcher_9(
+   out: *mut u8,
+   state: Word,
+   channel: Word,
+   text: *const u8,
+   len: usize,
+   extra_a: Word,
+   extra_b: Word,
+   intl: Word,
+   intl_vtable: Word,
+) -> *mut u8 {
+   let orig = orig(&MATCHER_9);
+   // SAFETY: forwarded from the matcher detour.
+   if unsafe { try_match_plugin(out, state, text, len, intl, intl_vtable) } {
+      return out;
+   }
+   // SAFETY: forwards all 9 arguments to the original matcher.
+   unsafe { orig(out, state, channel, text, len, extra_a, extra_b, intl, intl_vtable) }
 }
 
 /// What is typed for option `name`: Discord writes `name:value` pills, so the
@@ -2479,6 +2540,7 @@ mod tests {
          collect:      callee,
          convert:      callee,
          matcher:      callee,
+         matcher_args: 7,
          by_id:        callee,
          command_size: 0x238,
          id_at:        0x190,

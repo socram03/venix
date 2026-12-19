@@ -35,9 +35,11 @@ const CTA_ANCHOR: &[u8] = b"mana-cta-tooltip-bubble";
 /// Located `leyline::tooltip_view::Tooltip::render` entry and struct offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TooltipRender {
-   /// `fn(out: *mut AnyElement, args: *const RenderArgs) -> *mut AnyElement`,
+   /// `fn(out, args)` (`args_arg = 1`) or `fn(out, flag, args)` (`args_arg = 2`),
    /// where `args` holds `{ tooltip: &Tooltip, cx: &&mut App, window: &mut Window }`.
    pub render:         usize,
+   /// 0-based argument index carrying `*const RenderArgs` (`1` or `2`).
+   pub args_arg:       usize,
    /// Byte offset of `text: SharedString` inside `Tooltip`.
    pub text:           usize,
    /// Byte offset of `custom_content: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>`
@@ -51,12 +53,34 @@ pub fn tooltip_render(ix: &Index<'_>) -> Found<TooltipRender> {
    let render_addr = find_render(ix)?;
    let render = ix.func(render_addr)?;
    entry_hookable(ix, render.start)?;
-   Abi::plain(&[Arg::Ptr, Arg::Ptr]).check(ix, "Tooltip::render", render.start)?;
-
    let steps = render.steps();
-   let args_reg = ix.isa.arg(1).ok_or("Tooltip::render: no second argument register")?;
-   let (this_at, this_reg) = find_tooltip_load(ix, &steps, args_reg)
-      .ok_or_else(|| format!("Tooltip::render {:#x} does not load &Tooltip from [args+0]", render.start))?;
+   // Check which argument index actually carries `*const RenderArgs` before
+   // verifying ABI: `Abi::plain(&[Ptr, Ptr])` also accepts a 3-arg function
+   // whose second arg is an unused scalar (`fn(out, flag, args)` in 2.0.101989).
+   let (args_arg, this_at, this_reg) = [1_usize, 2_usize]
+      .into_iter()
+      .find_map(|idx| {
+         let reg = ix.isa.arg(idx)?;
+         let (at, this_reg) = find_tooltip_load(ix, &steps, reg)?;
+         Some((idx, at, this_reg))
+      })
+      .ok_or_else(|| {
+         format!(
+            "Tooltip::render {:#x} does not load &Tooltip from [args+0]",
+            render.start
+         )
+      })?;
+   match args_arg {
+      1 => Abi::plain(&[Arg::Ptr, Arg::Ptr]).check(ix, "Tooltip::render", render.start)?,
+      2 => {
+         Abi::plain(&[Arg::Ptr, Arg::Scalar, Arg::Ptr]).check(
+            ix,
+            "Tooltip::render",
+            render.start,
+         )?;
+      },
+      _ => unreachable!(),
+   }
 
    let candidates = prologue_rc_fields(&steps[this_at..], this_reg);
    if candidates.is_empty() {
@@ -82,6 +106,7 @@ pub fn tooltip_render(ix: &Index<'_>) -> Found<TooltipRender> {
 
    Ok(TooltipRender {
       render: render.start,
+      args_arg,
       text,
       custom_content,
    })
@@ -98,8 +123,24 @@ fn funcs_loading(ix: &Index<'_>, needle: &[u8]) -> BTreeSet<usize> {
 fn find_render(ix: &Index<'_>) -> Found<usize> {
    let shake = funcs_loading(ix, SHAKE_ANCHOR);
    let cta = funcs_loading(ix, CTA_ANCHOR);
-   let both: Vec<usize> = shake.intersection(&cta).copied().collect();
-   one("Tooltip::render (mana-tooltip-shake & mana-cta-tooltip-bubble)", &both)
+   let direct: Vec<usize> = shake.intersection(&cta).copied().collect();
+   if !direct.is_empty() {
+      return one("Tooltip::render (mana-tooltip-shake & mana-cta-tooltip-bubble)", &direct);
+   }
+   // Builds since 2.0.101989 outline the CTA bubble helper while keeping
+   // `mana-tooltip-shake` in `Tooltip::render` itself.
+   let via_helper: Vec<usize> = shake
+      .iter()
+      .copied()
+      .filter(|&addr| {
+         ix.func(addr)
+            .is_ok_and(|func| func.calls().iter().any(|callee| cta.contains(callee)))
+      })
+      .collect();
+   one(
+      "Tooltip::render (mana-tooltip-shake & mana-cta-tooltip-bubble)",
+      &via_helper,
+   )
 }
 
 /// Finds the prologue load `this_reg = [args + 0]` where `args` starts in `args_reg`.

@@ -149,7 +149,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
       return Err(format!("ManaTheme TypeId not found in {global:?}"));
    }
    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
-   let sync_theme = locate_sync_theme(ix, set_global)?;
+   let sync_theme = locate_sync_theme(ix, set_global, readers)?;
    let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
    let get_mut = locate_get_mut(ix)?;
    let colors_size = decode_colors_size(ix, get_mut)?;
@@ -931,25 +931,55 @@ fn decode_drop_layout(
 /// `App::set_global::<ManaTheme>` invokes immediately afterwards to rebuild
 /// Discord's GPUI component `Theme` global (colors, fonts, shadows) from the
 /// newly installed `ManaTheme`.
-fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
+fn locate_sync_theme(ix: &Index<'_>, set_global: usize, readers: &[usize]) -> Found<usize> {
    let func = ix.func(set_global)?;
-   let shadow_loaders: Vec<usize> = ix
+   let mut shadow_loaders: Vec<usize> = ix
       .literal(b"shadow-low")
       .iter()
       .map(|f| f.start)
       .collect();
+   shadow_loaders.sort_unstable();
+   shadow_loaders.dedup();
+   let loads_shadow = |callee: usize| shadow_loaders.binary_search(&callee).is_ok();
    let mut next_callees = Vec::new();
    for caller in func.callers() {
       let calls = caller.calls();
       for pair in calls.windows(2) {
-         if pair[0] == set_global && shadow_loaders.binary_search(&pair[1]).is_ok() {
+         if pair[0] == set_global && loads_shadow(pair[1]) {
             next_callees.push(pair[1]);
          }
       }
    }
    next_callees.sort_unstable();
    next_callees.dedup();
-   one("ManaTheme sync_theme", &next_callees)
+   if !next_callees.is_empty() {
+      return one("ManaTheme sync_theme", &next_callees);
+   }
+   // Builds since 2.0.101989 move the `"shadow-low"` load into a theme reader
+   // called by `sync_theme` (which is still called right after `set_global`).
+   let mut via_helper = Vec::new();
+   for caller in func.callers() {
+      let calls = caller.calls();
+      for pair in calls.windows(2) {
+         if pair[0] != set_global {
+            continue;
+         }
+         let callee = pair[1];
+         if ix.func(callee).is_ok_and(|cf| {
+            cf.calls()
+               .iter()
+               .any(|call| loads_shadow(*call) || readers.contains(call))
+         }) && crate::locate::abi::Abi::plain(&[crate::locate::abi::Arg::Ptr])
+            .check(ix, "ManaTheme sync_theme", callee)
+            .is_ok()
+         {
+            via_helper.push(callee);
+         }
+      }
+   }
+   via_helper.sort_unstable();
+   via_helper.dedup();
+   one("ManaTheme sync_theme", &via_helper)
 }
 
 /// Locates the `fn(*const c_void, *mut c_void) -> bool` pool sync helper

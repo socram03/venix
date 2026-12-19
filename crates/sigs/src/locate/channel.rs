@@ -444,17 +444,61 @@ pub struct ChannelToolbar {
    pub on_click:     usize,
 }
 
+/// Finds the `tb-members` load in `nav/toolbar.rs`, handling builds where
+/// `tb-members-host` or Leyline field helpers also load the same prefix.
+fn toolbar_members_load<'ix>(
+   ix: &'ix Index<'_>,
+   id_arg: Reg,
+   len_arg: Reg,
+) -> Found<(usize, usize, Func<'ix>)> {
+   if let Ok((load, members_id)) = exact_load(ix, TOOLBAR_MEMBERS_ID) {
+      let toolbar = ix
+         .function(load)
+         .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
+      return Ok((load, members_id, toolbar));
+   }
+   let toolbar_funcs = ix.source("nav/toolbar.rs");
+   let len = u64::try_from(TOOLBAR_MEMBERS_ID.len()).unwrap_or(0);
+   let mut hits = Vec::new();
+   for at in ix.text(TOOLBAR_MEMBERS_ID) {
+      for (load, members_id) in ix.loads_of(at..at + 1) {
+         let Some(func) = ix.function(load) else {
+            continue;
+         };
+         if !toolbar_funcs.iter().any(|it| it.start == func.start) {
+            continue;
+         }
+         let steps = func.flat_steps();
+         let mut loaded = false;
+         let mut matched = false;
+         flow::walk(ix.isa, &steps, |_, step, regs| {
+            loaded |= step.at == load;
+            if let Op::Call(_) = step.op
+               && loaded
+               && !matched
+               && regs[usize::from(id_arg)] == Val::Addr(members_id)
+               && regs[usize::from(len_arg)] == Val::Imm(len)
+            {
+               matched = true;
+            }
+         });
+         if matched {
+            hits.push((load, members_id, func));
+         }
+      }
+   }
+   one("tb-members load", &hits)
+}
+
 /// Finds [`ChannelToolbar`] from the member list button's id.
 ///
 /// The function loading the id builds the button with the first call that
 /// takes the id, sets its click handler, and appends it to the toolbar it
 /// returns with the last call before its first return past the build.
 pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
-   let (load, members_id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
-   let toolbar = ix
-      .function(load)
-      .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
    let id_arg = ix.isa.slot_arg(0).ok_or("no id argument register")?;
+   let len_arg = ix.isa.slot_arg(1).ok_or("no id length argument register")?;
+   let (load, members_id, toolbar) = toolbar_members_load(ix, id_arg, len_arg)?;
    let steps = toolbar.flat_steps();
 
    let mut builds = Vec::new();
