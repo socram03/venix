@@ -58,7 +58,7 @@ use phoenix_sigs::{
 
 mod card;
 mod catalog;
-mod chrome;
+pub mod chrome;
 mod general;
 pub mod hosted;
 mod markup;
@@ -1503,14 +1503,14 @@ impl Builder {
    }
 
    /// Rounded bordered card container matching Discord's native Settings cards.
-   fn card(&self, gap_px: f32, pad_px: f32, radius_px: f32, border_alpha: f32) -> RawDiv {
-      let border = chrome::Theme::alpha(self.theme.border, border_alpha);
+   fn card(&self, gap_px: f32, pad_px: f32, radius_px: f32, _border_alpha: f32) -> RawDiv {
       let mut d = self.v_stack(gap_px);
       self.style_div(&mut d, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
          s.lengths(&s.at.corner_radii, gpui_px(radius_px));
          s.lengths(&s.at.padding, gpui_px(pad_px));
-         s.hsla(s.at.border_color, border);
+         s.hsla(s.at.border_color, self.theme.border_subtle());
+         s.solid_background(self.theme.surface_tint());
       });
       d
    }
@@ -1519,24 +1519,18 @@ impl Builder {
    /// desktop plugins, when `str_into_any` and `div_push_any` are available.
    fn compat_badge(&self, compat: DesktopCompat) -> Option<RawDiv> {
       let label = compat.tag()?;
-      let (bg, text) = compat.colors()?;
-      let mut badge = self.text_line(label, text, 12.0)?;
-      self.style_div(&mut badge, |s| {
-         s.solid_background(bg);
-         s.lengths(&s.at.corner_radii, gpui_px(6.0));
-         s.pad_xy(10.0, 4.0);
-      });
-      Some(badge)
+      let (tint, alpha) = compat.tint(self.theme)?;
+      self.chip(label, tint, alpha)
    }
 
-   /// A small pill in `tint`, filled with the same color at `alpha`, for the
-   /// header's status chips, in [`Self::compat_badge`]'s geometry.
+   /// A small semantic pill with readable primary text over a tinted surface,
+   /// preserving contrast on both Dark and Light Discord themes.
    fn chip(&self, label: &str, tint: [f32; 4], alpha: f32) -> Option<RawDiv> {
-      let mut pill = self.text_line(label, tint, 12.0)?;
+      let mut pill = self.text_line(label, self.theme.text, chrome::TYPE_SUPPORT)?;
       self.style_div(&mut pill, |s| {
-         s.solid_background([tint[0], tint[1], tint[2], alpha]);
-         s.lengths(&s.at.corner_radii, gpui_px(6.0));
-         s.pad_xy(9.0, 3.0);
+         s.solid_background(chrome::Theme::tint(tint, alpha));
+         s.lengths(&s.at.corner_radii, gpui_px(chrome::RADIUS_PILL));
+         s.pad_xy(8.0, 3.0);
       });
       Some(pill)
    }
@@ -1546,9 +1540,8 @@ impl Builder {
    #[cfg(any(windows, target_os = "linux"))]
    fn progress_bar(&self, done: f32) -> RawDiv {
       const BAR_PX: f32 = 6.0;
-      let pal = crate::mana_theme::sunbird_palette();
-      let track = crate::mana_theme::color_to_hsla(pal.border, Some(0.35));
-      let fill = crate::mana_theme::color_to_hsla(pal.accent, None);
+      let track = chrome::Theme::tint(self.theme.border, 0.35);
+      let fill = self.theme.accent;
       let mut bar = self.raw_div();
       self.style_div(&mut bar, |s| {
          s.length(s.at.size[0], W_FULL);
@@ -1568,12 +1561,11 @@ impl Builder {
 
    /// Subtle 1px horizontal divider line between sections or rows.
    fn divider(&self) -> RawDiv {
-      let border = chrome::Theme::alpha(self.theme.border, 0.24);
       let mut d = self.raw_div();
       self.style_div(&mut d, |s| {
          s.length(s.at.border_widths[2], gpui_px(1.0));
          s.length(s.at.size[1], gpui_px(1.0));
-         s.hsla(s.at.border_color, border);
+         s.hsla(s.at.border_color, self.theme.border_subtle());
       });
       d
    }
@@ -1743,7 +1735,7 @@ impl Builder {
          s.lengths(&s.at.padding, gpui_px(4.0));
          s.length(s.at.size[0], fraction(0.5));
       });
-      let chosen_bg = chrome::Theme::alpha(pal.accent, 0.18);
+      let chosen_bg = chrome::Theme::tint(pal.accent, 0.18);
       let accent = pal.accent;
       for (at, &(label, chosen)) in options.iter().enumerate() {
          let Some(line) = self.text_line(label, if chosen { text } else { muted }, 14.0) else {
@@ -1776,9 +1768,9 @@ impl Builder {
       let theme = self.theme;
       self.style_div(div, |s| {
          s.lengths(&s.at.border_widths, gpui_px(1.0));
-         s.lengths(&s.at.corner_radii, gpui_px(8.0));
+         s.lengths(&s.at.corner_radii, gpui_px(chrome::RADIUS_CARD));
          s.pad_xy(12.0, 10.0);
-         s.hsla(s.at.border_color, chrome::Theme::alpha(theme.border, 0.6));
+         s.hsla(s.at.border_color, chrome::Theme::tint(theme.border, 0.6));
          s.solid_background(theme.code);
       });
    }
@@ -2155,22 +2147,18 @@ fn fallback_switch_row(
    vtbl: *const RcFnVtbl,
    action_id: u64,
 ) -> RawDiv {
+   // Taffy `AlignItems`/`JustifyContent` discriminants matching `h_row_gap`
+   // and `modal::push_section`.
    const ALIGN_CENTER: u8 = 4;
-   const JUSTIFY_BETWEEN: u8 = 7;
-   const JUSTIFY_END: u8 = 2;
-   const JUSTIFY_START: u8 = 1;
-   const SEMIBOLD: f32 = 500.0;
+   const JUSTIFY_START: u8 = 0;
+   const JUSTIFY_END: u8 = 1;
+   const JUSTIFY_BETWEEN: u8 = 6;
 
    let b = Builder::new(sym);
-   let pal = crate::mana_theme::sunbird_palette();
-   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   let track_bg = if checked {
-      crate::mana_theme::color_to_hsla(pal.accent, None)
-   } else {
-      crate::mana_theme::color_to_hsla(pal.bg_surface, None)
-   };
-   let border_color = crate::mana_theme::color_to_hsla(pal.border, None);
+   let text_color = b.theme.text;
+   let muted_color = b.theme.muted;
+   let track_bg = if checked { b.theme.accent } else { b.theme.surface };
+   let border_color = b.theme.border_subtle();
    let thumb_color = argb_to_hsla(0xFFFF_FFFF);
 
    let mut text_col = b.v_stack(2.0);
@@ -2181,14 +2169,25 @@ fn fallback_switch_row(
       s.float(s.at.flex_shrink, 1.0);
    });
    if !label.is_empty()
-      && let Some(title) =
-         b.text_line_sized(label, text_color, gpui_px(14.0), gpui_px(20.0), Some(SEMIBOLD))
+      && let Some(title) = b.text_line_sized(
+         label,
+         text_color,
+         gpui_px(chrome::TYPE_ROW),
+         gpui_px(20.0),
+         Some(chrome::WEIGHT_MEDIUM),
+      )
    {
       text_col = b.push_div(text_col, title);
    }
    if let Some(desc) = description
       && !desc.is_empty()
-      && let Some(sub) = b.text_line_sized(desc, muted_color, gpui_px(12.0), gpui_px(16.0), None)
+      && let Some(sub) = b.text_line_sized(
+         desc,
+         muted_color,
+         gpui_px(chrome::TYPE_SUPPORT),
+         gpui_px(16.0),
+         None,
+      )
    {
       text_col = b.push_div(text_col, sub);
    }
@@ -3496,14 +3495,12 @@ impl DesktopCompat {
       }
    }
 
-   /// `(background, text)` HSLA colors for non-full compat badges.
-   const fn colors(self) -> Option<([f32; 4], [f32; 4])> {
+   /// `(tint, alpha)` from the live theme for non-full compat badges.
+   const fn tint(self, theme: chrome::Theme) -> Option<([f32; 4], f32)> {
       match self {
          Self::Full => None,
-         // Warm amber
-         Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
-         // Soft violet/purple — distinct from neutral buttons and red Remove
-         Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
+         Self::Partial => Some((theme.warning, 0.18)),
+         Self::Unsupported => Some((theme.muted, 0.16)),
       }
    }
 }

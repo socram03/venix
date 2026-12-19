@@ -91,7 +91,7 @@ fn bulk_links(b: &Builder) -> RawDiv {
          b.style_div(&mut chip, |s| {
             s.pad_xy(10.0, 3.0);
             s.lengths(&s.at.corner_radii, gpui_px(4.0));
-            s.solid_background(Theme::alpha(color, 0.14));
+            s.solid_background(Theme::tint(color, 0.14));
          });
          links = b.push_div(links, b.clickable(chip, Action::SetAllPlugins(on)));
       }
@@ -171,9 +171,6 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions
 }
 
-/// HSLA red for a plugin whose patch this Discord build lacks.
-const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
-
 /// A plugin's card: its name, description and desktop support on the left,
 /// the gear or info icon and its switch on the right.
 fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
@@ -188,7 +185,7 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    }
    let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
    let badge = if broken {
-      b.chip("Broken on this Discord build", BROKEN, 0.14)
+      b.chip("Broken on this Discord build", b.theme.danger, 0.18)
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };
@@ -304,10 +301,10 @@ pub(super) fn frame(b: &Builder, body: RawDiv, controls: RawDiv) -> RawDiv {
       s.lengths(&s.at.border_widths, gpui_px(1.0));
       s.lengths(&s.at.corner_radii, gpui_px(10.0));
       s.lengths(&s.at.padding, gpui_px(14.0));
-      s.hsla(s.at.border_color, Theme::alpha(b.theme.border, 0.24));
+      s.hsla(s.at.border_color, b.theme.border_subtle());
       // A faint tint of the text color lifts the card off whatever the theme
       // paints behind it, where a solid surface gray clashed with dark themes.
-      s.solid_background(Theme::alpha(b.theme.text, 0.03));
+      s.solid_background(b.theme.surface_tint());
       s.length(s.at.size[0], fraction(0.5));
       // Flex items keep their content's width unless allowed below it, which
       // pushed the pair past the page and the text past the controls.
