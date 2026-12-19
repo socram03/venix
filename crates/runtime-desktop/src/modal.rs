@@ -552,16 +552,13 @@ static OVERLAY_ARGS: AtomicUsize = AtomicUsize::new(5);
 /// The main window's scope when the hooked render serves other windows too.
 static OVERLAY_SCOPE: OnceLock<phoenix_sigs::locate::modal::Scope> = OnceLock::new();
 
-/// Original main-window helper gating [`overlay_render_detour`] when the shared
-/// overlay list is hooked directly and multiple windows share the same scope.
-static ORIG_OVERLAY_GATE: OnceLock<OverlayRenderFn> = OnceLock::new();
-
-/// Whether [`overlay_render_detour`] must only act while inside [`ORIG_OVERLAY_GATE`].
-static OVERLAY_GATED: AtomicBool = AtomicBool::new(false);
+/// Original non-main caller (e.g. call-popout thunk) suppressed inside
+/// [`overlay_render_detour`] when the shared overlay list is hooked directly.
+static ORIG_OVERLAY_EXCLUDE: OnceLock<OverlayRenderFn> = OnceLock::new();
 
 thread_local! {
-   /// True while the current thread is inside the main window's overlay helper.
-   static IN_MAIN_OVERLAY: Cell<bool> = const { Cell::new(false) };
+   /// True while the current thread is inside an excluded popout overlay thunk.
+   static IN_EXCLUDED_OVERLAY: Cell<bool> = const { Cell::new(false) };
 }
 
 type ModalNewFn = unsafe extern "C" fn(*mut RawModal, *const SharedString) -> *mut RawModal;
@@ -3055,22 +3052,20 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    if let Some(scope) = found.overlay_scope {
       let _ = OVERLAY_SCOPE.set(scope);
    }
-   if let Some(gate) = found.overlay_gate {
+   if let Some(exclude) = found.overlay_exclude {
       // SAFETY: runs from `prepare` before Discord threads execute;
-      // `overlay_gate_detour` forwards all arguments verbatim to the
-      // main-window overlay helper while setting `IN_MAIN_OVERLAY`.
-      let Some(orig_gate) = (unsafe {
+      // `overlay_exclude_detour` forwards all arguments verbatim to the
+      // excluded popout thunk while setting `IN_EXCLUDED_OVERLAY`.
+      if let Some(orig_exclude) = unsafe {
          crate::hook_sret::<OverlayRenderFn>(
             image,
-            gate,
-            overlay_gate_detour as *const () as usize,
-            "desktop modal: overlay gate hook failed",
+            exclude,
+            overlay_exclude_detour as *const () as usize,
+            "desktop modal: overlay exclude hook failed",
          )
-      }) else {
-         return;
-      };
-      let _ = ORIG_OVERLAY_GATE.set(orig_gate);
-      OVERLAY_GATED.store(true, Ordering::Release);
+      } {
+         let _ = ORIG_OVERLAY_EXCLUDE.set(orig_exclude);
+      }
    }
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `overlay_render_detour` forwards every argument of
@@ -3091,9 +3086,11 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    install_transitions(ix);
    crate::notices::enable(ANIMATION_FRAME.get().is_some());
    log::info!(
-      "desktop modal: hooked Workspace::render_overlays @ {:#x} (gate={:x?}, push={:x?}) {:x?}",
+      "desktop modal: hooked Workspace::render_overlays @ {:#x} (scope={:x?}, exclude={:x?}, \
+       push={:x?}) {:x?}",
       found.overlay_render,
-      found.overlay_gate,
+      found.overlay_scope,
+      found.overlay_exclude,
       found.vec_push_any,
       found.layout,
    );
@@ -3535,15 +3532,15 @@ fn read_field(app: *mut c_void, which: FieldSlot) -> Option<String> {
 // Workspace::render_overlays Detour & Native Modal Builder
 // ---------------------------------------------------------------------------
 
-struct MainOverlayGuard(bool);
+struct ExcludedOverlayGuard(bool);
 
-impl Drop for MainOverlayGuard {
+impl Drop for ExcludedOverlayGuard {
    fn drop(&mut self) {
-      IN_MAIN_OVERLAY.set(self.0);
+      IN_EXCLUDED_OVERLAY.set(self.0);
    }
 }
 
-unsafe extern "C" fn overlay_gate_detour(
+unsafe extern "C" fn overlay_exclude_detour(
    sret: *mut RawVecAny,
    a1: usize,
    a2: usize,
@@ -3557,12 +3554,12 @@ unsafe extern "C" fn overlay_gate_detour(
    a10: usize,
    a11: usize,
 ) -> *mut RawVecAny {
-   let Some(orig) = ORIG_OVERLAY_GATE.get().copied() else {
+   let Some(orig) = ORIG_OVERLAY_EXCLUDE.get().copied() else {
       return sret;
    };
-   let prev = IN_MAIN_OVERLAY.replace(true);
-   let _guard = MainOverlayGuard(prev);
-   // SAFETY: forwards Discord's arguments verbatim to the main-window helper.
+   let prev = IN_EXCLUDED_OVERLAY.replace(true);
+   let _guard = ExcludedOverlayGuard(prev);
+   // SAFETY: forwards Discord's arguments verbatim to the excluded popout thunk.
    unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) }
 }
 
@@ -3580,9 +3577,9 @@ unsafe extern "C" fn overlay_render_detour(
    a10: usize,
    a11: usize,
 ) -> *mut RawVecAny {
-   if OVERLAY_GATED.load(Ordering::Acquire) && !IN_MAIN_OVERLAY.get() {
+   if IN_EXCLUDED_OVERLAY.get() {
       if let Some(orig) = ORIG_OVERLAY_RENDER.get().copied() {
-         // SAFETY: another window's overlays, forwarded to Discord unchanged.
+         // SAFETY: excluded popout window's overlays, forwarded unchanged.
          return unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
       }
       return sret;

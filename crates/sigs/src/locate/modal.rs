@@ -61,12 +61,11 @@ pub struct Modal {
    /// Set when the hooked render is the overlay list itself, which other
    /// windows call too, and only calls with this scope are the main window's.
    pub overlay_scope:       Option<Scope>,
-   /// Set when the main window inlined its overlay thunk into a larger render
-   /// helper whose scope matches other callers (e.g. call-popout from
-   /// 2.0.101989): hooking this caller gates `overlay_render` to main-window
-   /// frames only.
+   /// Set when hooking the shared overlay list directly and a non-main caller
+   /// (e.g. the call-popout thunk in 2.0.101989+) passes the same scope byte:
+   /// hooking this caller suppresses `overlay_render` during its frames.
    #[serde(default)]
-   pub overlay_gate:        Option<usize>,
+   pub overlay_exclude:     Option<usize>,
    pub vec_push_any:        VecPush,
    pub modal_new:           usize,
    pub modal_into_any:      usize,
@@ -167,7 +166,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       .filter_map(|setter| ix.func(setter).ok())
       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
       .collect::<Vec<_>>();
-   let (overlay, overlay_args, overlay_scope, overlay_gate) = overlay_render(ix)?;
+   let (overlay, overlay_args, overlay_scope, overlay_exclude) = overlay_render(ix)?;
    if !OVERLAY_ARGS.contains(&overlay_args) {
       return Err(format!(
          "Workspace::render_overlays takes {overlay_args} arguments"
@@ -184,7 +183,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       overlay_render: overlay.start,
       overlay_args,
       overlay_scope,
-      overlay_gate,
+      overlay_exclude,
       vec_push_any,
       modal_new,
       modal_into_any,
@@ -313,17 +312,17 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
 const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
 
 /// The overlay render that runs every frame, how many arguments it takes, and
-/// the scope or caller gate that picks out the main window's calls when that
-/// render is shared. Before 2383 that is [`overlay_draw`], which drew every
-/// overlay. From 2383 a list render calls it per open overlay that is not a
-/// profile and returns the `Vec<AnyElement>`, and the main window reaches the
+/// the scope or excluded caller that picks out the main window's calls when
+/// that render is shared. Before 2383 that is [`overlay_draw`], which drew
+/// every overlay. From 2383 a list render calls it per open overlay that is not
+/// a profile and returns the `Vec<AnyElement>`, and the main window reaches the
 /// list through a thunk that sets the scope argument, so the thunk takes one
 /// argument fewer. From 101321 the arm64 thunk is a 16-byte tail call too short
 /// for sunhook's jump, so the list is hooked and told the main window's calls
 /// by the scope the thunk sets. From 2.0.101989 the main window calls the list
-/// directly from its larger `search-results` window-root helper (while a small
-/// thunk belongs only to call-popout), so the list is hooked and gated on
-/// entering that main-window helper.
+/// from larger workspace/overlay closures (while the only small thunk belongs
+/// to call-popout), so the list is hooked directly with the scope filter and
+/// the call-popout thunk excluded.
 fn overlay_render<'ix>(
    ix: &'ix Index<'ix>,
 ) -> Found<(Func<'ix>, usize, Option<Scope>, Option<usize>)> {
@@ -365,15 +364,20 @@ fn overlay_render<'ix>(
    }
    let list_args = stack_arity(ix, &list)
       .ok_or("overlay list render's arguments did not decode")?;
-   let gate_args = stack_arity(ix, &main).unwrap_or(list_args);
-   if gate_args > *OVERLAY_ARGS.end() {
-      return Err(format!(
-         "main window overlay gate takes {gate_args} arguments"
-      ));
-   }
    entry_hookable(ix, list.start)?;
-   entry_hookable(ix, main.start)?;
-   Ok((list, list_args, None, Some(main.start)))
+   let popout = list
+      .callers()
+      .filter(|caller| caller.size() <= THUNK && caller.start != main.start)
+      .one("overlay popout thunk")
+      .ok();
+   let scope = popout.as_ref().and_then(|thunk| thunk_scope(ix, thunk));
+   let exclude = popout
+      .filter(|thunk| {
+         entry_hookable(ix, thunk.start).is_ok()
+            && stack_arity(ix, thunk).unwrap_or(list_args) <= *OVERLAY_ARGS.end()
+      })
+      .map(|thunk| thunk.start);
+   Ok((list, list_args, scope, exclude))
 }
 
 /// The constant a thunk passes in an argument register before it tails into

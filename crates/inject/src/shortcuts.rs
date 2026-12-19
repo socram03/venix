@@ -217,6 +217,23 @@ fn create(
    )
 }
 
+/// Prefers Discord's unversioned `app.ico` next to `Update.exe` (or inside
+/// `app`) so shortcuts keep their icon across Discord Phoenix updates; falls
+/// back to the client executable when no `app.ico` is present.
+fn icon_path(app: &Path) -> PathBuf {
+   if let Some(root) = crate::channel::root(app) {
+      let ico = root.join("app.ico");
+      if ico.is_file() {
+         return ico;
+      }
+   }
+   let ico = app.join("app.ico");
+   if ico.is_file() {
+      return ico;
+   }
+   crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"))
+}
+
 /// The Start Menu and Desktop shortcuts, and a Start Menu one for access gate
 /// only, for when the runtime crashes on a Discord build it doesn't know yet.
 /// Adds them when missing, or removes them.
@@ -232,7 +249,8 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
          "Discord past the access gate, without plugins",
       ),
    ];
-   let icon = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
+   let client = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
+   let icon = icon_path(app);
    if remove {
       for (lnk, ..) in &links {
          let _ = fs::remove_file(lnk);
@@ -240,7 +258,7 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
       init_com()?;
       // Back to Discord, since the launcher they start is about to go.
       for lnk in discord_links()? {
-         let _ = retarget(&lnk, |path| same_path(path, launcher), &icon);
+         let _ = retarget(&lnk, |path| same_path(path, launcher), &client);
       }
       return Ok(());
    }
@@ -263,10 +281,11 @@ pub fn route(app: &Path, launcher: &Path) -> misstep::Result<()> {
       let _ = retarget(&lnk, |path| crate::discord::is_client(app, path), launcher);
    }
    // A Discord update that renames its executable deletes the old one, which
-   // these shortcuts took their icon from.
-   if let Some(client) = crate::discord::client(app) {
+   // older shortcuts took their icon from.
+   let icon = icon_path(app);
+   if icon.is_file() {
       for lnk in links()? {
-         let _ = repair_icon(&lnk, launcher, &client);
+         let _ = repair_icon(&lnk, launcher, &icon);
       }
    }
    Ok(())
@@ -313,7 +332,13 @@ fn discord_links() -> misstep::Result<Vec<PathBuf>> {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-   left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+   if left.as_os_str().eq_ignore_ascii_case(right.as_os_str()) {
+      return true;
+   }
+   match (fs::canonicalize(left), fs::canonicalize(right)) {
+      (Ok(a), Ok(b)) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+      _ => false,
+   }
 }
 
 /// A saved shortcut, loaded with its target and icon file.
@@ -419,13 +444,11 @@ fn retarget(
 }
 
 /// Points the icon of `shortcut` at `icon` when it starts `launcher` and its
-/// icon file is gone.
+/// icon is unset or points to a removed build.
 fn repair_icon(shortcut: &Path, launcher: &Path, icon: &Path) -> misstep::Result<()> {
    let shortcut = Shortcut::load(shortcut)?;
-   if !same_path(&shortcut.target, launcher)
-      || shortcut.icon.as_os_str().is_empty()
-      || shortcut.icon.exists()
-   {
+   let broken = shortcut.icon.as_os_str().is_empty() || !shortcut.icon.exists();
+   if !broken || !same_path(&shortcut.target, launcher) {
       return Ok(());
    }
    shortcut.set_icon(icon)?;
