@@ -43,7 +43,7 @@ use crate::{
 /// notification that asked before kept `discord-update.prompted`, and could
 /// go unseen, so the dialog keeps its own record.
 const PROMPTED: &str = "discord-update.asked";
-const WHERE: &str = "User Settings -> Sunbird -> Updater";
+const WHERE: &str = "User Settings -> Sunbird";
 /// How long a start's dialog waits for Discord's window to draw.
 const WINDOW_WAIT: Duration = Duration::from_secs(60);
 /// How long a dialog stays open unanswered before it counts as closed.

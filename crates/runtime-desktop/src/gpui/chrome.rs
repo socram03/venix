@@ -14,10 +14,18 @@ pub(super) const CONTENT_WIDTH: f32 = 920.0;
 pub const RADIUS_CARD: f32 = 8.0;
 pub const RADIUS_PILL: f32 = 6.0;
 
+/// Spacing scale (4 / 8 / 12 / 16 / 24).
+pub(super) const SPACE_SM: f32 = 8.0;
+pub(super) const SPACE_MD: f32 = 12.0;
+pub(super) const SPACE_LG: f32 = 16.0;
+
 /// Type scale matching Discord's Settings hierarchy.
+pub(super) const TYPE_TITLE: f32 = 20.0;
+pub(super) const TYPE_SECTION: f32 = 16.0;
 pub(super) const TYPE_ROW: f32 = 14.0;
 pub(super) const TYPE_SUPPORT: f32 = 12.0;
 
+pub(super) const WEIGHT_SEMIBOLD: f32 = 600.0;
 pub(super) const WEIGHT_MEDIUM: f32 = 500.0;
 
 /// Fallback border opacity when Discord's border token is opaque.

@@ -1165,10 +1165,12 @@ fn wrap_scale_fade(
 /// Main-thread-owned GPUI `Entity<FieldState>` handles, lazily created on first
 /// render when `window` and `app` are live.
 struct FieldEntities {
-   url:    Option<RawEntity>,
-   secret: Option<RawEntity>,
-   code:   Option<RawEntity>,
-   search: Option<RawEntity>,
+   url:            Option<RawEntity>,
+   secret:         Option<RawEntity>,
+   code:           Option<RawEntity>,
+   plugins_search: Option<RawEntity>,
+   catalog_search: Option<RawEntity>,
+   themes_search:  Option<RawEntity>,
 }
 
 impl FieldEntities {
@@ -1177,17 +1179,21 @@ impl FieldEntities {
          FieldSlot::Secret => &mut self.secret,
          FieldSlot::Url => &mut self.url,
          FieldSlot::Code => &mut self.code,
-         FieldSlot::Search => &mut self.search,
+         FieldSlot::PluginsSearch => &mut self.plugins_search,
+         FieldSlot::CatalogSearch => &mut self.catalog_search,
+         FieldSlot::ThemesSearch => &mut self.themes_search,
       }
    }
 }
 
 static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
    Mutex::new(FieldEntities {
-      url:    None,
-      secret: None,
-      code:   None,
-      search: None,
+      url:            None,
+      secret:         None,
+      code:           None,
+      plugins_search: None,
+      catalog_search: None,
+      themes_search:  None,
    })
 });
 
@@ -1734,7 +1740,17 @@ enum FieldSlot {
    Secret,
    Url,
    Code,
-   Search,
+   PluginsSearch,
+   CatalogSearch,
+   ThemesSearch,
+}
+
+/// Which Sunbird settings tab owns a persistent search box.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchScope {
+   Plugins,
+   Catalog,
+   Themes,
 }
 
 /// A text box drawn on a page, and what it holds.
@@ -1743,19 +1759,27 @@ pub struct PageField {
    pub text:    String,
 }
 
-/// The Sunbird page's search box, which keeps its text while the page is
-/// closed.
-pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
-   const PLACEHOLDER: &str = "Search for a plugin...";
+/// A Sunbird tab's own search box, kept separate per tab so queries never bleed
+/// across Plugins, Discover, and Themes.
+pub fn search_field(
+   app: *mut c_void,
+   window: *mut c_void,
+   scope: SearchScope,
+) -> Option<PageField> {
+   let (slot, placeholder) = match scope {
+      SearchScope::Plugins => (FieldSlot::PluginsSearch, "Search installed plugins..."),
+      SearchScope::Catalog => (FieldSlot::CatalogSearch, "Search catalog..."),
+      SearchScope::Themes => (FieldSlot::ThemesSearch, "Search themes..."),
+   };
    let tf = FIELD_SYM.get()?;
    // SAFETY: called from the settings section's render on the GPUI main
    // thread, with its live `app` and `window`.
-   let ent = unsafe { ensure_field_entity(app, window, FieldSlot::Search, PLACEHOLDER) }?;
+   let ent = unsafe { ensure_field_entity(app, window, slot, placeholder) }?;
    // SAFETY: as above, and the field's entity is not leased while the section
    // renders.
    let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
    // SAFETY: `ent` is the live search field's entity.
-   let element = unsafe { field_element(tf, ent, None, PLACEHOLDER) };
+   let element = unsafe { field_element(tf, ent, None, placeholder) };
    Some(PageField { element, text })
 }
 

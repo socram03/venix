@@ -1,7 +1,15 @@
-//! The Plugin Catalog tab: the site's plugins and those of the repositories
-//! the user added, with their install buttons.
+//! The Discover tab: official plugins and user repositories rendered as
+//! single-column grouped rows with Secondary install actions and a clickable
+//! details modal.
 
-use std::collections::HashSet;
+use std::{
+   collections::HashSet,
+   ptr,
+   sync::{
+      Arc,
+      OnceLock,
+   },
+};
 
 use phoenix_runtime::{
    repos::{
@@ -25,19 +33,23 @@ use super::{
    DesktopCompat,
    InstallProgress,
    Installed,
+   OpenMenu,
    RawDiv,
    SWITCH_FN_VTBL,
    UiState,
+   chrome,
    install_progress,
    matches_query,
+   page,
    register_action,
+   run,
 };
 
-/// The filters, the user's repositories, then the site's plugins and theirs
-/// as a grid of cards, each with its install button.
+/// Header, search/filter toolbar, configured repositories, and the single-
+/// column catalog list.
 pub(super) fn render_tab(
    b: &Builder,
-   root: RawDiv,
+   mut root: RawDiv,
    installed: &HashSet<String>,
    ui: &UiState,
    search: Option<crate::modal::PageField>,
@@ -48,9 +60,19 @@ pub(super) fn render_tab(
       Some(CatalogGroup::Partial),
       Some(CatalogGroup::Other),
    ];
-   let dropdown = super::page::Dropdown {
+
+   root = b.push_div(
+      root,
+      page::page_header(
+         b,
+         "Discover",
+         Some("Install official and repository plugins · click any row for details"),
+      ),
+   );
+
+   let dropdown = page::Dropdown {
       label:   CatalogGroup::label(ui.catalog_filter),
-      open:    ui.catalog_filter_open,
+      open:    ui.is_open(OpenMenu::CatalogFilter),
       toggle:  Action::ToggleCatalogFilterMenu,
       options: GROUPS
          .into_iter()
@@ -63,7 +85,7 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let mut buttons = b.h_row(6.0, false);
+   let mut buttons = b.h_row(chrome::SPACE_SM, false);
    buttons = b.push_button(
       buttons,
       "sunbird-catalog-add-repo",
@@ -80,10 +102,10 @@ pub(super) fn render_tab(
       BtnSize::Small,
       Action::RefreshCatalog,
    );
-   let mut actions = b.h_row(12.0, false);
+   let mut actions = b.h_row(chrome::SPACE_MD, false);
    actions = hide_installed(b, actions, ui.catalog_installed);
    actions = b.push_div(actions, buttons);
-   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
+   let (mut root, query) = page::toolbar(b, root, search, Some(&dropdown), actions);
 
    repos::fetch_all(false);
    let added = repos::list();
@@ -104,10 +126,10 @@ pub(super) fn render_tab(
    }
 
    // A plugin counts as this entry's only when it came from the same
-   // catalog, so the official card of a plugin installed from a repository
+   // catalog, so the official entry of a plugin installed from a repository
    // still offers the official one.
    let sources = repos::sources();
-   let cards = items
+   let rows: Vec<RawDiv> = items
       .filter(|item| {
          ui.catalog_filter
             .is_none_or(|group| CatalogGroup::of(item) == group)
@@ -115,19 +137,125 @@ pub(super) fn render_tab(
       })
       .filter_map(|item| {
          let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
-         (!ours || ui.catalog_installed == Installed::Shown).then(|| item_card(b, item, ours))
+         (!ours || ui.catalog_installed == Installed::Shown).then(|| item_row(b, item, ours))
       })
       .collect();
+   let empty_body = if ui.catalog_installed == Installed::Hidden {
+      "All matching plugins are installed, or no plugins match your filter."
+   } else {
+      "No plugins match the current filters."
+   };
    b.push_div(
       root,
-      super::plugins::grid(
+      page::grouped_list(
          b,
-         "Plugin Catalog",
-         cards,
-         "No plugins match the current filters.",
+         "Available Plugins",
+         rows,
+         "Nothing here",
+         empty_body,
          None,
       ),
    )
+}
+
+/// Opens a native details modal for a catalog entry when the user clicks its
+/// row body.
+pub(super) fn open_details(repo: Option<&str>, name: &str) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let item = repo.map_or_else(
+      || {
+         if let Catalog::Loaded(items) = update::catalog() {
+            items.into_iter().find(|item| item.name == name)
+         } else {
+            None
+         }
+      },
+      |url| repos::find(url, name),
+   );
+   let Some(item) = item else {
+      return;
+   };
+
+   let installed = phoenix_runtime::plugins()
+      .iter()
+      .any(|plugin| plugin.name == item.name)
+      && repos::sources().get(&item.name) == item.repo.as_ref();
+
+   let mut sections = Vec::new();
+   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
+      sections.push(ModalSection::Notice {
+         title:  "Note".to_owned(),
+         text:   note.to_owned(),
+         danger: false,
+      });
+   }
+   if let Some(url) = item.repo.as_deref()
+      && !repos::is_first_party(url)
+   {
+      sections.push(ModalSection::Notice {
+         title:  format!("Third-party repository: {}", repos::label(url)),
+         text:   "Sunbird does not review third-party repositories. Install only from people you \
+                  trust."
+            .to_owned(),
+         danger: true,
+      });
+   }
+   if !item.description.is_empty() {
+      sections.push(ModalSection::Text {
+         title: None,
+         text:  item.description.clone(),
+      });
+   }
+   let mut meta = Vec::new();
+   match item.repo.as_deref() {
+      None => meta.push("Source: Official Sunbird catalog".to_owned()),
+      Some(url) if repos::is_first_party(url) => {
+         meta.push(format!("Source: Venix ({})", repos::label(url)));
+      },
+      Some(url) => meta.push(format!("Source: {}", repos::label(url))),
+   }
+   match DesktopCompat::of(&item.name, &item.platform) {
+      DesktopCompat::Full => meta.push("Full desktop support".to_owned()),
+      DesktopCompat::Partial => meta.push("Partial desktop support".to_owned()),
+      DesktopCompat::Unsupported => meta.push("Unsupported on this platform".to_owned()),
+   }
+   sections.push(ModalSection::Text {
+      title: Some("Details".to_owned()),
+      text:  meta.join("\n"),
+   });
+
+   let modal_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&modal_id);
+   if item.platform.supported() {
+      let action = item.repo.clone().map_or_else(
+         || Action::InstallCatalog(item.name.clone()),
+         |repo| Action::InstallFromRepo(repo, item.name.clone()),
+      );
+      sections.push(ModalSection::Footer(vec![ModalButton {
+         label:    if installed { "Reinstall" } else { "Install" }.to_owned(),
+         icon:     None,
+         size:     None,
+         danger:   false,
+         primary:  true,
+         on_press: Arc::new(move || {
+            if let Some(&id) = close_id.get() {
+               crate::modal::close_page(id);
+            }
+            run(action.clone(), ptr::null_mut(), ptr::null_mut());
+         }),
+      }]));
+   }
+   let id = crate::modal::open_page(PageModalSpec {
+      title: item.name,
+      sections,
+      frames: Vec::new(),
+   });
+   let _ = modal_id.set(id);
 }
 
 /// Adds the Hide Installed tick box to `row`, or on a build without
@@ -175,7 +303,7 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
    }
    match catalog {
       Catalog::Unfetched | Catalog::Loading => {
-         let mut message = b.card(8.0, 14.0, 8.0, 0.18);
+         let mut message = b.card(8.0, 14.0, chrome::RADIUS_CARD, 0.22);
          message = b.push_div(
             message,
             b.text_block(
@@ -186,7 +314,7 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
          (b.push_div(root, message), Vec::new())
       },
       Catalog::Failed(err) => {
-         let mut message = b.card(8.0, 14.0, 8.0, 0.22);
+         let mut message = b.card(8.0, 14.0, chrome::RADIUS_CARD, 0.22);
          message = b.push_div(
             message,
             b.action_row(
@@ -205,100 +333,84 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
    }
 }
 
-/// The repositories the user added, each with what its last fetch found and
-/// a button that removes it.
+/// The repositories the user added, as a single-column grouped list.
 fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
-   let mut card = b.card(10.0, 14.0, 8.0, 0.22);
-   let only_first_party = added.iter().all(|repo| repos::is_first_party(&repo.url));
-   let subtitle = if only_first_party {
-      "Configured plugin repositories for this build."
-   } else {
-      "Sunbird does not review third-party repositories. Install only from people you trust."
-   };
-   card = b.push_div(card, b.text_block("Plugin Repositories", subtitle));
-   for (index, repo) in added.iter().enumerate() {
-      let label = if repos::is_first_party(&repo.url) {
-         format!("Venix ({})", repo.label())
-      } else {
-         repo.label()
-      };
-      let (status, color) = match &repo.state {
-         Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), b.theme.muted),
-         Fetch::Loaded(items) => {
-            (
-               format!(
-                  "{} plugin{}",
-                  items.len(),
-                  if items.len() == 1 { "" } else { "s" }
-               ),
-               b.theme.muted,
-            )
-         },
-         Fetch::Failed(err) => (format!("Could not load: {err}"), b.theme.danger),
-      };
-      let mut text = b.v_stack(2.0);
-      match (
-         b.text_line_weighted(&label, b.theme.text, 14.0, Some(600.0)),
-         b.text_line(&status, color, 13.0),
-      ) {
-         (Some(title), Some(line)) => {
-            text = b.push_div(text, title);
-            text = b.push_div(text, line);
-         },
-         _ => text = b.push_div(text, b.text_block(&label, &status)),
-      }
-      b.style_div(&mut text, |s| {
-         s.length(s.at.min_size[0], super::gpui_px(0.0));
-         s.float(s.at.flex_shrink, 1.0);
-      });
-      let mut row = b.h_row(12.0, true);
-      row = b.push_div(row, text);
-      row = b.push_button(
-         row,
-         &format!("sunbird-repo-remove-{index}"),
-         "Remove",
-         BtnVariant::Critical,
-         BtnSize::Small,
-         Action::RemoveRepository(repo.url.clone()),
-      );
-      card = b.push_div(card, row);
-   }
-   card
+   let rows: Vec<RawDiv> = added
+      .iter()
+      .enumerate()
+      .map(|(index, repo)| {
+         let label = if repos::is_first_party(&repo.url) {
+            format!("Venix ({})", repo.label())
+         } else {
+            repo.label()
+         };
+         let (status, badge) = match &repo.state {
+            Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), None),
+            Fetch::Loaded(items) => {
+               (
+                  format!(
+                     "{} plugin{}",
+                     items.len(),
+                     if items.len() == 1 { "" } else { "s" }
+                  ),
+                  None,
+               )
+            },
+            Fetch::Failed(err) => {
+               (
+                  format!("Could not load: {err}"),
+                  b.chip("Error", b.theme.danger, 0.18),
+               )
+            },
+         };
+         let body = page::row_text(b, &label, None, &status, badge);
+         let mut controls = b.h_row(0.0, false);
+         controls = b.push_button(
+            controls,
+            &format!("sunbird-repo-remove-{index}"),
+            "Remove",
+            BtnVariant::Critical,
+            BtnSize::Small,
+            Action::RemoveRepository(repo.url.clone()),
+         );
+         page::list_row(b, body, controls, None)
+      })
+      .collect();
+   page::grouped_list(
+      b,
+      "Repositories",
+      rows,
+      "No repositories",
+      "Add a repository to browse external plugins.",
+      None,
+   )
 }
 
-/// A listed plugin's card: its name, description and note, and its install
-/// button over its desktop support and, for a repository's, a warning that
-/// it is not official.
-fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+/// One listed plugin row: left clickable body opens details, right Secondary
+/// button installs or reinstalls without flooding the list with Primary CTA
+/// fills.
+fn item_row(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
    let mut desc = item.description.clone();
    if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
-      desc.push_str(" · Note: ");
+      if !desc.is_empty() {
+         desc.push_str(" · ");
+      }
       desc.push_str(note);
    }
 
-   let compat = b.compat_badge(DesktopCompat::of(&item.name, &item.platform));
-   let source_chip = item.repo.as_deref().map(|repo| {
+   // Keep at most one badge per row; carry repository name in muted meta.
+   let meta = item.repo.as_deref().map(|repo| {
       if repos::is_first_party(repo) {
-         b.chip("Venix", b.theme.accent, 0.16)
+         "Venix".to_owned()
       } else {
-         let label = format!("Unofficial repository: {}", repos::label(repo));
-         let chip = b.chip(&label, b.theme.danger, 0.16);
-         // Without the styled line, the description carries the warning.
-         if chip.is_none() {
-            desc = format!("{label} · {desc}");
-         }
-         chip
+         repos::label(repo)
       }
    });
-   let badge = match (compat, source_chip.flatten()) {
-      (Some(compat), Some(chip)) => {
-         let mut row = b.h_row(6.0, false);
-         row = b.push_div(row, chip);
-         Some(b.push_div(row, compat))
-      },
-      (compat, chip) => chip.or(compat),
+   let badge = match item.repo.as_deref() {
+      Some(repo) if !repos::is_first_party(repo) => b.chip("Third-party", b.theme.danger, 0.18),
+      _ => b.compat_badge(DesktopCompat::of(&item.name, &item.platform)),
    };
-   let text = super::plugins::card_text(b, &item.name, &desc, badge);
+   let body = page::row_text(b, &item.name, meta.as_deref(), &desc, badge);
 
    let progress = install_progress(item.repo.as_deref(), &item.name);
    let (button_label, variant) = match progress {
@@ -306,10 +418,9 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
       Some(InstallProgress::Done(_)) => ("Installed", BtnVariant::Secondary),
       Some(InstallProgress::Failed(_)) => ("Failed", BtnVariant::Critical),
       None if installed => ("Reinstall", BtnVariant::Secondary),
-      None => ("Install", BtnVariant::Primary),
+      None => ("Install", BtnVariant::Secondary),
    };
-   // Nothing this platform cannot run offers an install.
-   let mut controls = b.h_row(8.0, false);
+   let mut controls = b.h_row(chrome::SPACE_SM, false);
    if item.platform.supported() {
       controls = b.push_button(
          controls,
@@ -323,5 +434,13 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
          ),
       );
    }
-   super::plugins::frame(b, text, controls)
+   page::list_row(
+      b,
+      body,
+      controls,
+      Some(Action::OpenCatalogItem(
+         item.repo.clone(),
+         item.name.clone(),
+      )),
+   )
 }

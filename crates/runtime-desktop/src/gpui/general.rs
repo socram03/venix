@@ -5,9 +5,12 @@ use std::sync::{
    OnceLock,
 };
 
-use phoenix_runtime::update::{
-   self,
-   Channel,
+use phoenix_runtime::{
+   PluginInfo,
+   update::{
+      self,
+      Channel,
+   },
 };
 
 use super::{
@@ -16,8 +19,11 @@ use super::{
    BtnVariant,
    Builder,
    ChannelStep,
-   RawDiv,
    RELEASE,
+   RawDiv,
+   UiState,
+   chrome,
+   page,
 };
 #[cfg(any(windows, target_os = "linux"))]
 use std::sync::PoisonError;
@@ -33,17 +39,37 @@ use super::{
 
 pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 
-pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   root = heading(b, root, "Developer");
-   root = b.push_div(root, developer_card(b));
+pub(super) fn render_tab(
+   b: &Builder,
+   mut root: RawDiv,
+   ui: &UiState,
+   all: &[PluginInfo],
+) -> RawDiv {
+   let total = all.len();
+   let enabled = all.iter().filter(|plugin| plugin.state.is_on()).count();
+   let sub = if total == 0 {
+      format!("v{RELEASE} · No plugins installed yet")
+   } else {
+      format!("v{RELEASE} · {enabled} of {total} plugins on")
+   };
+   root = b.push_div(root, page::page_header(b, "Sunbird", Some(&sub)));
+   if let Some(notice) = page::status_notice(b, true) {
+      root = b.push_div(root, notice);
+   }
+   root = heading(b, root, "Updates");
+   root = b.push_div(root, updates_card(b, ui));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   root = heading(b, root, "Developer");
+   root = b.push_div(root, developer_card(b));
+   root = heading(b, root, "Community");
+   root = b.push_div(root, community_card(b));
    root
 }
 
 /// A muted heading above a card, so a long tab reads as groups.
 fn heading(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
-   if let Some(label) = b.text_line_weighted(title, b.theme.muted, 13.0, Some(600.0)) {
+   if let Some(label) = page::section_heading(b, title) {
       root = b.push_div(root, label);
    }
    root
@@ -52,7 +78,7 @@ fn heading(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
 /// Discord's staff switches, Sunbird's developer mode, and the runtime
 /// controls.
 fn developer_card(b: &Builder) -> RawDiv {
-   let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
+   let mut dev_card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
    dev_card = b.push_div(
       dev_card,
       b.switch_row(
@@ -75,6 +101,19 @@ fn developer_card(b: &Builder) -> RawDiv {
          ),
          crate::config::load().developer_mode,
          Action::ToggleDeveloperMode,
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
+   dev_card = b.push_div(
+      dev_card,
+      b.action_row(
+         "sunbird-reload-all",
+         "Reload All Plugins",
+         "Re-evaluate every enabled plugin without restarting Discord.",
+         "Reload All",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::ReloadAll,
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());
@@ -126,7 +165,7 @@ fn developer_card(b: &Builder) -> RawDiv {
 /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
 fn startup_card(b: &Builder) -> RawDiv {
    let config = crate::config::load();
-   let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
+   let mut start_card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
    start_card = b.push_div(
       start_card,
       b.switch_row(
@@ -151,17 +190,6 @@ fn startup_card(b: &Builder) -> RawDiv {
          ),
       );
    }
-   start_card = b.push_div(start_card, b.divider());
-   start_card = b.push_div(
-      start_card,
-      b.switch_row(
-         "sunbird-auto-update",
-         "Auto-update Sunbird on launch",
-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
-         config.auto_update,
-         Action::SetStartupSetting(|config, on| config.auto_update = on),
-      ),
-   );
    let failed = crate::health::snapshot().feature_failures();
    if !failed.is_empty() {
       let names = failed
@@ -184,11 +212,12 @@ fn startup_card(b: &Builder) -> RawDiv {
    start_card
 }
 
-/// Sunbird's own update check, Discord's own update on Windows and Linux, then the
-/// server invite.
-pub(super) fn updater_card(b: &Builder) -> RawDiv {
+/// Sunbird's own update check, auto-update toggle, channel switch, and a
+/// collapsible Discord build group so advanced build tools stay out of the way.
+fn updates_card(b: &Builder, ui: &UiState) -> RawDiv {
+   let config = crate::config::load();
    let (desc, button, variant, action) = update_state();
-   let mut card = b.card(10.0, 16.0, 8.0, 0.20);
+   let mut card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
    card = b.push_div(
       card,
       b.action_row(
@@ -201,22 +230,68 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
+   card = b.push_div(card, b.divider());
+   card = b.push_div(
+      card,
+      b.switch_row(
+         "sunbird-auto-update",
+         "Auto-update Sunbird on launch",
+         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+         config.auto_update,
+         Action::SetStartupSetting(|config, on| config.auto_update = on),
+      ),
+   );
    card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
+
    #[cfg(any(windows, target_os = "linux"))]
    {
-      // A switch to prerelease shows its download under the switch.
-      if !matches!(crate::channel_gate::gate(), crate::channel_gate::Gate::Staging(_)) {
-         card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
-      }
-      if crate::config::load().developer_mode {
-         card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
+      let staging = matches!(
+         crate::channel_gate::gate(),
+         crate::channel_gate::Gate::Staging(_)
+      );
+      let active_download = matches!(
+         crate::discord_update::state(),
+         crate::discord_update::State::Downloading { .. }
+            | crate::discord_update::State::Unpacking(_)
+            | crate::discord_update::State::Ready(_)
+            | crate::discord_update::State::Failed(_)
+      );
+      let expanded = ui.discord_build_open || active_download;
+      card = b.push_div(card, b.divider());
+      card = b.push_div(
+         card,
+         b.action_row(
+            "sunbird-discord-build-toggle",
+            "Discord Build",
+            "Manage Discord Phoenix updates and developer manifest installs.",
+            if expanded { "Hide" } else { "Show" },
+            BtnVariant::Secondary,
+            BtnSize::Small,
+            Action::ToggleDiscordBuild,
+         ),
+      );
+      if expanded {
+         if !staging {
+            card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
+         }
+         if config.developer_mode {
+            card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
+         }
       }
    }
    #[cfg(target_os = "macos")]
-   if let Some(row) = discord_info_row(b) {
-      card = b.push_div(b.push_div(card, b.divider()), row);
+   {
+      let _ = ui;
+      if let Some(row) = discord_info_row(b) {
+         card = b.push_div(b.push_div(card, b.divider()), row);
+      }
    }
-   card = b.push_div(b.push_div(card, b.divider()), server_row(b));
+   card
+}
+
+fn community_card(b: &Builder) -> RawDiv {
+   let mut card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
+   card = b.push_div(card, server_row(b));
    card
 }
 

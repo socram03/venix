@@ -60,12 +60,12 @@ use super::{
    BtnVariant,
    Builder,
    RawDiv,
-   plugins::{
-      GEAR_SVG,
-      card_text,
-      frame,
-      grid,
-   },
+   W_FULL,
+   chrome,
+   gpui_px,
+   matches_query,
+   page,
+   plugins::GEAR_SVG,
 };
 use crate::{
    gpui_theme::{
@@ -87,8 +87,7 @@ enum Notice {
 
 static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
 
-/// Shows `result` on the tab, and a failure as a toast too in case the page
-/// is gone, then redraws the page.
+/// Shows `result` inline on the Themes tab and redraws the page.
 fn report(result: Result<String, String>) {
    let notice = match result {
       Ok(done) => {
@@ -97,7 +96,6 @@ fn report(result: Result<String, String>) {
       },
       Err(err) => {
          log::warn!("sunbird themes: {err}");
-         phoenix_ui_desktop::toast(&err);
          Notice::Failed(err)
       },
    };
@@ -781,50 +779,63 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
    }
 }
 
-/// The import buttons and the last action's result, then a card per theme.
-pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+/// Header, search & import toolbar, inline status notice, and single-column
+/// grouped theme rows.
+pub(super) fn render_tab(
+   b: &Builder,
+   mut root: RawDiv,
+   search: Option<crate::modal::PageField>,
+) -> RawDiv {
    let supported = mana_theme::is_supported();
-   let root = b.push_div(root, toolbar(b, supported));
-   let active = looks::active_file();
-   let cards = gpui_theme::list(&looks::themes_dir())
-      .into_iter()
-      .map(|theme| card(b, theme, active.as_deref(), supported))
-      .collect();
-   b.push_div(
+   root = b.push_div(
       root,
-      grid(
+      page::page_header(
          b,
          "Themes",
-         cards,
-         "Import a .theme.css file or link, or put one in the themes folder.",
-         None,
+         Some("One theme shows at a time. Turn it off to restore Discord's colors."),
       ),
+   );
+   if let Some(notice) = inline_notice(b, supported) {
+      root = b.push_div(root, notice);
+   }
+   let (root, query) = page::toolbar(b, root, search, None, toolbar_actions(b));
+   let active = looks::active_file();
+   let all = gpui_theme::list(&looks::themes_dir());
+   let rows: Vec<RawDiv> = all
+      .iter()
+      .filter(|theme| {
+         matches_query(&theme.name, theme.description.as_deref(), &query)
+            || matches_query(&theme.file, theme.author.as_deref(), &query)
+      })
+      .map(|theme| theme_row(b, theme, active.as_deref(), supported))
+      .collect();
+   let (empty_title, empty_body) = if all.is_empty() {
+      (
+         "No themes yet",
+         "Import a .theme.css file or link, or drop one into the themes folder.",
+      )
+   } else {
+      ("No matching themes", "Try clearing your search.")
+   };
+   b.push_div(
+      root,
+      page::grouped_list(b, "Installed Themes", rows, empty_title, empty_body, None),
    )
 }
 
-/// What the switches do, the import and folder buttons, and the last
-/// action's result.
-fn toolbar(b: &Builder, supported: bool) -> RawDiv {
-   let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
-   let mut row = b.h_row(10.0, true);
-   if let Some(about) = b.text_line(
-      "One theme shows at a time. Turning it off brings back Discord's colors.",
-      b.theme.muted,
-      13.0,
-   ) {
-      row = b.push_div(row, about);
-   }
-   let mut actions = b.h_row(6.0, false);
+/// Primary import action alongside secondary URL and folder actions.
+fn toolbar_actions(b: &Builder) -> RawDiv {
+   let mut actions = b.h_row(chrome::SPACE_SM, false);
    for (id, label, variant, action) in [
       (
          "sunbird-theme-import-file",
-         "+ File",
+         "Import File",
          BtnVariant::Primary,
          Action::ImportThemeFile,
       ),
       (
          "sunbird-theme-import-url",
-         "+ URL",
+         "Import URL",
          BtnVariant::Secondary,
          Action::ImportThemeUrl,
       ),
@@ -837,50 +848,50 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    ] {
       actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
    }
-   row = b.push_div(row, actions);
-   bar = b.push_div(bar, row);
+   actions
+}
 
-   let notice = NOTICE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .map(|notice| {
-         match notice {
-            Notice::Done(text) => (text.clone(), b.theme.positive),
-            Notice::Failed(text) => (text.clone(), b.theme.danger),
-         }
-      });
-   let unsupported = (!supported).then(|| {
+/// Quiet inline notice banner for unsupported builds or the last theme action.
+fn inline_notice(b: &Builder, supported: bool) -> Option<RawDiv> {
+   let (text, tint) = if supported {
+      let guard = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
+      match guard.as_ref()? {
+         Notice::Done(text) => (text.clone(), b.theme.positive),
+         Notice::Failed(text) => (text.clone(), b.theme.danger),
+      }
+   } else {
       (
          "This Discord build can't be themed, so themes can be managed but not shown.".to_owned(),
          b.theme.danger,
       )
+   };
+   let mut bar = b.v_stack(4.0);
+   b.style_div(&mut bar, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.pad_xy(14.0, 10.0);
+      s.lengths(&s.at.corner_radii, gpui_px(chrome::RADIUS_CARD));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(s.at.border_color, chrome::Theme::tint(tint, 0.38));
+      s.solid_background(chrome::Theme::tint(tint, 0.10));
    });
-   for (text, color) in unsupported.into_iter().chain(notice) {
-      if let Some(line) = b.text_line(&text, color, 13.0) {
-         bar = b.push_div(bar, line);
-      }
+   if let Some(line) = b.text_line(&text, b.theme.text, chrome::TYPE_SUPPORT) {
+      Some(b.push_div(bar, line))
+   } else {
+      Some(b.push_div(bar, b.text_block(&text, "")))
    }
-   bar
 }
 
-/// A theme's name, description, author and file, with its delete button and
-/// switch.
-fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
-   let mut desc = theme.description.unwrap_or_default();
-   for part in theme
+/// One theme row: left clickable text block opens settings (or editor), right
+/// sibling holds gear/edit/delete icons and the enable switch.
+fn theme_row(b: &Builder, theme: &ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
+   let meta = theme
       .author
-      .map(|author| format!("by {author}"))
-      .into_iter()
-      .chain([theme.file.clone()])
-   {
-      if !desc.is_empty() {
-         desc.push_str(" · ");
-      }
-      desc.push_str(&part);
-   }
-   let text = card_text(b, &theme.name, &desc, None);
-   let mut controls = b.h_row(8.0, false);
+      .as_ref()
+      .map_or_else(|| theme.file.clone(), |author| format!("by {author} · {}", theme.file));
+   let desc = theme.description.as_deref().unwrap_or_default();
+   let body = page::row_text(b, &theme.name, Some(&meta), desc, None);
+
+   let mut controls = b.h_row(chrome::SPACE_SM, false);
    if theme.settings
       && let Some(gear) = b.icon_button(
          GEAR_SVG,
@@ -891,8 +902,18 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
       controls = b.push_div(controls, gear);
    }
    for (svg, fallback, color, action) in [
-      (PENCIL_SVG, "Edit", b.theme.muted, Action::EditTheme(theme.file.clone())),
-      (TRASH_SVG, "Delete", b.theme.danger, Action::DeleteTheme(theme.file.clone())),
+      (
+         PENCIL_SVG,
+         "Edit",
+         b.theme.muted,
+         Action::EditTheme(theme.file.clone()),
+      ),
+      (
+         TRASH_SVG,
+         "Delete",
+         b.theme.danger,
+         Action::DeleteTheme(theme.file.clone()),
+      ),
    ] {
       if let Some(icon) = b.tinted_icon_button(svg, fallback, color, action) {
          controls = b.push_div(controls, icon);
@@ -906,11 +927,16 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
             "",
             None,
             active == Some(theme.file.as_str()),
-            Action::ToggleTheme(theme.file),
+            Action::ToggleTheme(theme.file.clone()),
          ),
       );
    }
-   frame(b, text, controls)
+   let row_click = if theme.settings {
+      Action::ThemeSettings(theme.file.clone())
+   } else {
+      Action::EditTheme(theme.file.clone())
+   };
+   page::list_row(b, body, controls, Some(row_click))
 }
 
 #[cfg(test)]

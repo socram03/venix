@@ -595,7 +595,7 @@ fn show(notice: Notice) {
    let (title, body) = (notice.title.clone(), notice.body.clone());
    if notices::show_when_ready(notice, BANNER_WAIT).is_none() {
       let body = format!(
-         "{} Open User Settings -> Sunbird -> Updater.",
+         "{} Open User Settings -> Sunbird.",
          body.unwrap_or_default()
       );
       phoenix_ui_desktop::notify(&title, Some(&body));

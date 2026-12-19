@@ -1,23 +1,25 @@
-//! The Plugins tab: one toolbar for search, install and bulk actions, then an
-//! equal-height card grid.
+//! The Plugins tab: search, filter, Manage menu, and a single-column Discord-
+//! style grouped list where clicking a row's text opens its settings modal and
+//! the right-hand switch stays an independent sibling.
 
 use phoenix_runtime::PluginInfo;
 
 use super::{
    Action,
+   BtnSize,
+   BtnVariant,
    Builder,
    DesktopCompat,
+   OpenMenu,
    PluginFilter,
    RawDiv,
    UiState,
-   chain,
-   chrome::Theme,
-   fraction,
-   gpui_px,
+   chrome,
    matches_query,
+   page,
 };
 
-/// Settings' gear, for a card whose plugin or theme has settings.
+/// Settings' gear, for a row whose plugin or theme has settings.
 pub(super) const GEAR_SVG: &str =
    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
     d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
@@ -26,17 +28,17 @@ pub(super) const GEAR_SVG: &str =
     3.18 L7.96 4.87 L9.81 4.10 L10.17 1.36 L13.83 1.36 L14.19 4.10 L16.04 4.87 L18.23 3.18 L20.82 \
     5.77 L19.13 7.96Z M12 8.6 A3.4 3.4 0 1 0 12 15.4 A3.4 3.4 0 1 0 12 8.6Z\"/></svg>";
 
-/// An `i` in a ring, for a card whose plugin has only details.
+/// An `i` in a ring, for a row whose plugin has only details.
 const INFO_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
                         fill-rule=\"evenodd\" d=\"M12 2 A10 10 0 1 0 12 22 A10 10 0 1 0 12 2Z M12 \
                         3.8 A8.2 8.2 0 1 1 12 20.2 A8.2 8.2 0 1 1 12 3.8Z M10.9 10.5 H13.1 V17 \
                         H10.9Z M12 6.4 A1.35 1.35 0 1 0 12 9.1 A1.35 1.35 0 1 0 12 6.4Z\"/></svg>";
 
-/// The filters, the install buttons and the bulk controls, then the plugin
-/// grid.
+/// Header, conditional Safe Mode notice, toolbar + Manage menu, and the
+/// single-column grouped plugin list.
 pub(super) fn render_tab(
    b: &Builder,
-   root: RawDiv,
+   mut root: RawDiv,
    plugins: &[PluginInfo],
    ui: &UiState,
    search: Option<crate::modal::PageField>,
@@ -46,9 +48,22 @@ pub(super) fn render_tab(
       PluginFilter::Enabled,
       PluginFilter::Disabled,
    ];
-   let dropdown = super::page::Dropdown {
+
+   let total = plugins.len();
+   let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   let subtitle = if total == 0 {
+      "No plugins installed yet. Open Discover to browse available plugins.".to_owned()
+   } else {
+      format!("{enabled} of {total} enabled · click any row to configure")
+   };
+   root = b.push_div(root, page::page_header(b, "Plugins", Some(&subtitle)));
+   if let Some(notice) = page::status_notice(b, false) {
+      root = b.push_div(root, notice);
+   }
+
+   let dropdown = page::Dropdown {
       label:   ui.filter.label(),
-      open:    ui.filter_open,
+      open:    ui.is_open(OpenMenu::PluginFilter),
       toggle:  Action::ToggleFilterMenu,
       options: FILTERS
          .into_iter()
@@ -61,42 +76,51 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let (root, query) = super::page::toolbar(b, root, search, &dropdown, toolbar_actions(b));
+   let (mut root, query) =
+      page::toolbar(b, root, search, Some(&dropdown), toolbar_actions(b, ui));
+   if ui.is_open(OpenMenu::PluginManage) {
+      root = b.push_div(root, manage_drawer(b));
+   }
 
-   let cards = plugins
+   let rows: Vec<RawDiv> = plugins
       .iter()
       .filter(|plugin| {
          ui.filter.keeps(plugin)
             && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
       })
-      .map(|plugin| card(b, plugin))
+      .map(|plugin| plugin_row(b, plugin))
       .collect();
-   let empty = if plugins.is_empty() {
-      "Open Plugin Catalog to install plugins."
+   let (empty_title, empty_body) = if plugins.is_empty() {
+      ("No plugins installed", "Open Discover to install plugins.")
    } else {
-      "No plugins match the current filters."
+      ("No matching plugins", "Try clearing your search or filter.")
    };
-   b.push_div(root, grid(b, "Plugins", cards, empty, Some(bulk_links(b))))
+   let bulk = (!plugins.is_empty()).then(|| bulk_actions(b));
+   b.push_div(
+      root,
+      page::grouped_list(b, "Installed", rows, empty_title, empty_body, bulk),
+   )
 }
 
-/// Enable All and Disable All as small green and red chips beside the plugin
-/// count, like the site's All and None.
-fn bulk_links(b: &Builder) -> RawDiv {
-   let mut links = b.h_row(8.0, false);
-   for (label, on, color) in [
-      ("Enable All", true, b.theme.positive),
-      ("Disable All", false, b.theme.danger),
-   ] {
-      if let Some(mut chip) = b.text_line_weighted(label, color, 13.0, Some(600.0)) {
-         b.style_div(&mut chip, |s| {
-            s.pad_xy(10.0, 3.0);
-            s.lengths(&s.at.corner_radii, gpui_px(4.0));
-            s.solid_background(Theme::tint(color, 0.14));
-         });
-         links = b.push_div(links, b.clickable(chip, Action::SetAllPlugins(on)));
-      }
-   }
-   links
+/// Neutral Secondary bulk controls beside the installed plugin count.
+fn bulk_actions(b: &Builder) -> RawDiv {
+   let mut actions = b.h_row(chrome::SPACE_SM, false);
+   actions = b.push_button(
+      actions,
+      "sunbird-plugins-enable-all",
+      "Enable All",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::SetAllPlugins(true),
+   );
+   b.push_button(
+      actions,
+      "sunbird-plugins-disable-all",
+      "Disable All",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::SetAllPlugins(false),
+   )
 }
 
 /// Shows Sunbird's plugins folder in the file manager. The opener waits for
@@ -153,29 +177,68 @@ pub(super) fn import_list() {
    }
 }
 
-/// Icon buttons beside the filter: install, the folder and plugin lists.
-fn toolbar_actions(b: &Builder) -> RawDiv {
-   let tools = [
-      ("LinkPlus", "Install from URL", Action::OpenInstallUrl),
-      ("FileUp", "Install from File", Action::InstallFromFile),
-      ("Folder", "Open Plugins Folder", Action::OpenPluginsFolder),
-      ("Download", "Import Plugin List", Action::ImportPlugins),
-      ("Upload", "Export Plugin List", Action::ExportPlugins),
-   ];
-   let mut actions = b.h_row(2.0, false);
-   for (icon, label, action) in tools {
-      if let Some(mut tool) = b.tool_button(icon, label, action) {
-         b.push_any(&mut actions, &mut tool);
-      }
-   }
-   actions
+/// Right-hand toolbar controls: one primary Install action plus a Manage
+/// menu holding secondary file/folder/list utilities.
+fn toolbar_actions(b: &Builder, ui: &UiState) -> RawDiv {
+   let mut actions = b.h_row(chrome::SPACE_SM, false);
+   actions = b.push_button(
+      actions,
+      "sunbird-plugins-install-url",
+      "Install URL",
+      BtnVariant::Primary,
+      BtnSize::Small,
+      Action::OpenInstallUrl,
+   );
+   b.push_button(
+      actions,
+      "sunbird-plugins-manage",
+      if ui.is_open(OpenMenu::PluginManage) {
+         "Manage \u{25b4}"
+      } else {
+         "Manage \u{25be}"
+      },
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::ToggleManageMenu,
+   )
 }
 
-/// A plugin's card: its name, description and desktop support on the left,
-/// the gear or info icon and its switch on the right.
-fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+/// Collapsible utility bar toggled by the Manage button so file, folder, and
+/// import/export actions stay accessible without cryptic icon-only clutter.
+fn manage_drawer(b: &Builder) -> RawDiv {
+   let bar = b.card(chrome::SPACE_SM, chrome::SPACE_MD, chrome::RADIUS_CARD, 0.22);
+   let mut row = b.h_row(chrome::SPACE_SM, false);
+   for (id, label, action) in [
+      (
+         "sunbird-manage-install-file",
+         "Install from File",
+         Action::InstallFromFile,
+      ),
+      (
+         "sunbird-manage-open-folder",
+         "Open Folder",
+         Action::OpenPluginsFolder,
+      ),
+      (
+         "sunbird-manage-import",
+         "Import List",
+         Action::ImportPlugins,
+      ),
+      (
+         "sunbird-manage-export",
+         "Export List",
+         Action::ExportPlugins,
+      ),
+   ] {
+      row = b.push_button(row, id, label, BtnVariant::Secondary, BtnSize::Small, action);
+   }
+   b.push_div(bar, row)
+}
+
+/// One plugin row: left clickable text block (name + author/version + single
+/// status badge + 1-line description), right sibling gear/info icon and switch.
+fn plugin_row(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    let mut desc = plugin.header.description.clone().unwrap_or_default();
-   // The modal shows the whole error; a stack trace would stretch the card.
    if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
       if !desc.is_empty() {
          desc.push_str(" · ");
@@ -183,15 +246,21 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
       desc.push_str("Error: ");
       desc.push_str(err);
    }
+   let meta = match (&plugin.header.version, &plugin.header.author) {
+      (Some(ver), Some(author)) => Some(format!("v{ver} · {author}")),
+      (Some(ver), None) => Some(format!("v{ver}")),
+      (None, Some(author)) => Some(author.clone()),
+      (None, None) => None,
+   };
    let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
    let badge = if broken {
-      b.chip("Broken on this Discord build", b.theme.danger, 0.18)
+      b.chip("Broken on this build", b.theme.danger, 0.18)
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };
-   let text = card_text(b, &plugin.name, &desc, badge);
+   let body = page::row_text(b, &plugin.name, meta.as_deref(), &desc, badge);
 
-   let mut controls = b.h_row(8.0, false);
+   let mut controls = b.h_row(chrome::SPACE_SM, false);
    let (svg, fallback) = if plugin.settings.is_empty() {
       (INFO_SVG, "i")
    } else {
@@ -200,7 +269,6 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
       controls = b.push_div(controls, icon);
    }
-   // A plugin this platform cannot run has nothing to switch.
    if plugin.state.supported() {
       controls = b.push_div(
          controls,
@@ -213,110 +281,5 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
          ),
       );
    }
-   frame(b, text, controls)
-}
-
-/// A card's name over its description, with `badge` under them.
-pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDiv>) -> RawDiv {
-   let mut text = b.v_stack(6.0);
-   // The styled lines need optional symbols; a build without them still names
-   // the plugin and shows its description through the required text block.
-   match (
-      b.text_line_weighted(name, b.theme.text, 15.0, Some(600.0)),
-      b.text_line(desc, b.theme.muted, 13.0),
-   ) {
-      (Some(title), Some(line)) => {
-         text = b.push_div(text, title);
-         text = b.push_div(text, line);
-      },
-      _ => text = b.push_div(text, b.text_block(name, desc)),
-   }
-   match badge {
-      Some(badge) => b.push_div(text, badge),
-      None => text,
-   }
-}
-
-/// `title` and its count, with any `end` at the far side, over `cards`, two to
-/// a row and as tall as the tallest in their row, or `empty` when there are
-/// none.
-pub(super) fn grid(
-   b: &Builder,
-   title: &str,
-   cards: Vec<RawDiv>,
-   empty: &str,
-   end: Option<RawDiv>,
-) -> RawDiv {
-   const ALIGN_STRETCH: u8 = 6;
-   let mut body = b.v_stack(10.0);
-   let mut head = b.h_row(12.0, true);
-   if let Some(label) = b.text_line_weighted(
-      &format!("{title} ({})", cards.len()),
-      b.theme.text,
-      16.0,
-      Some(600.0),
-   ) {
-      head = b.push_div(head, label);
-   }
-   if let Some(end) = end {
-      head = b.push_div(head, end);
-   }
-   body = b.push_div(body, head);
-   if cards.is_empty() {
-      let mut message = b.card(8.0, 16.0, 8.0, 0.18);
-      message = b.push_div(message, b.text_block("Nothing here", empty));
-      return b.push_div(body, message);
-   }
-   let mut rows = b.v_stack(12.0);
-   let mut cards = cards.into_iter();
-   while let Some(first) = cards.next() {
-      let mut row = b.h_row(12.0, false);
-      b.style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_STRETCH));
-      row = b.push_div(row, first);
-      if let Some(second) = cards.next() {
-         row = b.push_div(row, second);
-      } else {
-         // An empty half keeps a lone last card as wide as the others.
-         let mut spacer = b.raw_div();
-         b.style_div(&mut spacer, |s| {
-            s.length(s.at.size[0], fraction(0.5));
-            s.float(s.at.flex_shrink, 0.0);
-         });
-         row = b.push_div(row, spacer);
-      }
-      rows = b.push_div(rows, row);
-   }
-   b.push_div(body, rows)
-}
-
-/// A half-width card: `body` on the left, `controls` on the right.
-pub(super) fn frame(b: &Builder, body: RawDiv, controls: RawDiv) -> RawDiv {
-   const ALIGN_START: u8 = 2;
-   const JUSTIFY_SPACE_BETWEEN: u8 = 6;
-   let mut card = chain(b.sym.div_flex, b.raw_div());
-   b.style_div(&mut card, |s| {
-      s.lengths(&s.at.gap, gpui_px(12.0));
-      s.set(s.at.align_items, ALIGN_START);
-      s.set(s.at.justify_content, JUSTIFY_SPACE_BETWEEN);
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.lengths(&s.at.corner_radii, gpui_px(10.0));
-      s.lengths(&s.at.padding, gpui_px(14.0));
-      s.hsla(s.at.border_color, b.theme.border_subtle());
-      // A faint tint of the text color lifts the card off whatever the theme
-      // paints behind it, where a solid surface gray clashed with dark themes.
-      s.solid_background(b.theme.surface_tint());
-      s.length(s.at.size[0], fraction(0.5));
-      // Flex items keep their content's width unless allowed below it, which
-      // pushed the pair past the page and the text past the controls.
-      s.length(s.at.min_size[0], gpui_px(0.0));
-   });
-   let mut body = body;
-   b.style_div(&mut body, |s| {
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex_shrink, 1.0);
-   });
-   card = b.push_div(card, body);
-   let mut controls = controls;
-   b.style_div(&mut controls, |s| s.float(s.at.flex_shrink, 0.0));
-   b.push_div(card, controls)
+   page::list_row(b, body, controls, Some(Action::OpenPlugin(plugin.name.clone())))
 }

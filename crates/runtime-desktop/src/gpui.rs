@@ -535,25 +535,22 @@ pub enum Tab {
    Themes,
    Catalog,
    General,
-   Updater,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 5] = [
+   pub(crate) const ALL: [Self; 4] = [
       Self::General,
       Self::Plugins,
-      Self::Themes,
       Self::Catalog,
-      Self::Updater,
+      Self::Themes,
    ];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
          Self::General => "Sunbird",
          Self::Plugins => "Plugins",
+         Self::Catalog => "Discover",
          Self::Themes => "Themes",
-         Self::Catalog => "Plugin Catalog",
-         Self::Updater => "Updater",
       }
    }
 
@@ -571,9 +568,8 @@ impl Tab {
       match self {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
-         Self::Themes => "sunbird-themes",
          Self::Catalog => "sunbird-catalog",
-         Self::Updater => "sunbird-updater",
+         Self::Themes => "sunbird-themes",
       }
    }
 }
@@ -587,7 +583,9 @@ pub fn selected_tab() -> Tab {
 }
 
 pub fn select_tab(tab: Tab) {
-   UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
+   let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   ui.tab = tab;
+   ui.open_menu = None;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -597,16 +595,38 @@ enum PluginFilter {
    Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMenu {
+   PluginFilter,
+   PluginManage,
+   CatalogFilter,
+}
+
 #[derive(Clone)]
 struct UiState {
-   tab:                 Tab,
-   filter:              PluginFilter,
-   filter_open:         bool,
-   catalog_filter:      Option<CatalogGroup>,
-   catalog_filter_open: bool,
-   catalog_installed:   Installed,
+   tab:                Tab,
+   filter:             PluginFilter,
+   open_menu:          Option<OpenMenu>,
    #[cfg(any(windows, target_os = "linux"))]
-   manifest_open:       bool,
+   discord_build_open: bool,
+   catalog_filter:     Option<CatalogGroup>,
+   catalog_installed:  Installed,
+   #[cfg(any(windows, target_os = "linux"))]
+   manifest_open:      bool,
+}
+
+impl UiState {
+   fn is_open(&self, menu: OpenMenu) -> bool {
+      self.open_menu == Some(menu)
+   }
+
+   fn toggle_menu(&mut self, menu: OpenMenu) {
+      self.open_menu = if self.open_menu == Some(menu) {
+         None
+      } else {
+         Some(menu)
+      };
+   }
 }
 
 /// The release this build belongs to. `update::VERSION` is the build stamp
@@ -631,14 +651,15 @@ enum CatalogGroup {
 impl Default for UiState {
    fn default() -> Self {
       Self {
-         tab:                 Tab::General,
-         filter:              PluginFilter::All,
-         filter_open:         false,
-         catalog_filter:      None,
-         catalog_filter_open: false,
-         catalog_installed:   Installed::Shown,
+         tab:                Tab::General,
+         filter:             PluginFilter::All,
+         open_menu:          None,
          #[cfg(any(windows, target_os = "linux"))]
-         manifest_open:       false,
+         discord_build_open: false,
+         catalog_filter:     None,
+         catalog_installed:  Installed::Shown,
+         #[cfg(any(windows, target_os = "linux"))]
+         manifest_open:      false,
       }
    }
 }
@@ -761,11 +782,16 @@ enum Action {
    SetTab(Tab),
    SetFilter(PluginFilter),
    ToggleFilterMenu,
+   ToggleManageMenu,
+   #[cfg(any(windows, target_os = "linux"))]
+   ToggleDiscordBuild,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
    /// The catalog's Hide Installed tick box, with what a press sets.
    SetCatalogInstalled(Installed),
    OpenPlugin(String),
+   OpenCatalogItem(Option<String>, String),
+   SetPluginEnabled(String, bool),
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
@@ -969,20 +995,35 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter = filter;
-            ui.filter_open = false;
+            ui.open_menu = None;
          },
          Action::ToggleFilterMenu => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .toggle_menu(OpenMenu::PluginFilter);
+         },
+         Action::ToggleManageMenu => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .toggle_menu(OpenMenu::PluginManage);
+         },
+         #[cfg(any(windows, target_os = "linux"))]
+         Action::ToggleDiscordBuild => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ui.filter_open = !ui.filter_open;
+            ui.discord_build_open = !ui.discord_build_open;
          },
          Action::SetCatalogFilter(group) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter = group;
-            ui.catalog_filter_open = false;
+            ui.open_menu = None;
          },
          Action::ToggleCatalogFilterMenu => {
-            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ui.catalog_filter_open = !ui.catalog_filter_open;
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .toggle_menu(OpenMenu::CatalogFilter);
          },
          Action::SetCatalogInstalled(installed) => {
             UI_STATE
@@ -991,6 +1032,11 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                .catalog_installed = installed;
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
+         Action::OpenCatalogItem(repo, name) => catalog::open_details(repo.as_deref(), &name),
+         Action::SetPluginEnabled(name, on) => {
+            phoenix_runtime::set_enabled(&name, on);
+            crate::settings::refresh();
+         },
          Action::ReloadAll => phoenix_runtime::reload_all(),
          Action::SetAllPlugins(on) => set_all_plugins(on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
@@ -1029,9 +1075,17 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             crate::modal::open_code_editor(name, source);
          },
          Action::OpenInstallUrl => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .open_menu = None;
             crate::modal::open_install_url();
          },
          Action::InstallFromFile => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .open_menu = None;
             std::thread::spawn(|| {
                let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
                   return;
@@ -1048,8 +1102,18 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
-         Action::ExportPlugins => plugins::export_list(),
+         Action::ExportPlugins => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .open_menu = None;
+            plugins::export_list();
+         },
          Action::ImportPlugins => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .open_menu = None;
             std::thread::spawn(plugins::import_list);
          },
          Action::UninstallPlugin(name) => {
@@ -1063,7 +1127,13 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::EditTheme(file) => themes::edit(file),
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
-         Action::OpenPluginsFolder => plugins::open_folder(),
+         Action::OpenPluginsFolder => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .open_menu = None;
+            plugins::open_folder();
+         },
          Action::InstallCatalog(name) if begin_install(None, &name) => {
             std::thread::spawn(move || {
                let result = update::install_listed(&name);
@@ -1788,25 +1858,6 @@ impl Builder {
    /// be drawn, running `action` when pressed.
    fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
       self.tinted_icon_button(svg, fallback, self.theme.muted, action)
-   }
-
-   /// Discord's `mana` icon as a toolbar button running `action`, with
-   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
-   fn tool_button(&self, mana: &str, label: &str, action: Action) -> Option<RawAnyElement> {
-      let mut cell = chain(self.sym.div_flex, self.raw_div());
-      self.style_div(&mut cell, |s| {
-         s.lengths(&s.at.padding, gpui_px(6.0));
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-      });
-      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
-      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
-         let mut icon = svg_icon(self, svgs, path, gpui_px(20.0), self.theme.muted);
-         self.push_any(&mut cell, &mut icon);
-      } else {
-         cell = self.push_div(cell, self.text_line(label, self.theme.muted, 13.0)?);
-      }
-      let id = format!("sunbird-tool-{mana}");
-      crate::composer::buttons::with_tooltip(self.clickable(cell, action), &id, label)
    }
 
    /// [`Self::icon_button`] in `color`, like the theme's danger red for a

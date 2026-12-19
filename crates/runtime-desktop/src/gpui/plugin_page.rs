@@ -148,9 +148,9 @@ fn page_spec(plugin: &phoenix_runtime::PluginInfo) -> PageModalSpec {
          label:       "Enabled".to_owned(),
          description: None,
          checked:     plugin.state.is_on(),
-         on_toggle:   Arc::new(move |_| {
+         on_toggle:   Arc::new(move |on| {
             run(
-               Action::TogglePlugin(owned.clone()),
+               Action::SetPluginEnabled(owned.clone(), on),
                ptr::null_mut(),
                ptr::null_mut(),
             );

@@ -456,7 +456,7 @@ pub struct SidebarGroup {
    pub after:     usize,
    pub kind:      usize,
    pub separator: u32,
-   pub icons:     [u16; 5],
+   pub icons:     [u16; 4],
    /// Where an inlined push keeps the `Vec`, as an offset from the entry the
    /// category constructor fills. `len` is read again after the constructor
    /// returns, so its hook can append before the category goes in.
@@ -543,9 +543,8 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       icons: [
          "Settings",
          "PuzzlePiece",
-         "PaintPalette",
          "Globe",
-         "Download",
+         "PaintPalette",
       ]
       .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
       list: offset,
