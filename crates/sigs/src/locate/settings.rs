@@ -449,6 +449,15 @@ pub struct SidebarRows {
    pub gear:          u16,
 }
 
+/// Native `SidebarItem::Custom(AnyElement)` discriminant and payload offset,
+/// used to render Discord's expandable sub-navigation rail directly under the
+/// selected Sunbird row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SidebarCustom {
+   pub tag:    u32,
+   pub offset: usize,
+}
+
 /// Native category constructor, Experience descriptor, and separator tag.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SidebarGroup {
@@ -461,6 +470,8 @@ pub struct SidebarGroup {
    /// category constructor fills. `len` is read again after the constructor
    /// returns, so its hook can append before the category goes in.
    pub list:      Option<isize>,
+   /// `SidebarItem::Custom(AnyElement)` layout when decoded from the sidebar.
+   pub custom:    Option<SidebarCustom>,
 }
 
 pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
@@ -535,6 +546,7 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       .filter(|value| *value < 32)
       .and_then(|value| u32::try_from(value).ok())
       .ok_or("sidebar category separator not found")?;
+   let custom = sidebar_custom(ix, &sidebar, &steps, rows, &inline, separator);
    Ok(SidebarGroup {
       heading,
       after,
@@ -548,7 +560,155 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       ]
       .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
       list: offset,
+      custom,
    })
+}
+
+/// Resolves `target` through outlined stubs and 1-instruction tail-branch
+/// thunks to check if it calls `want`.
+fn calls_target(ix: &Index<'_>, func: &Func<'_>, target: usize, want: usize) -> bool {
+   let resolved = func.through_outlined(target).unwrap_or(target);
+   if resolved == want {
+      return true;
+   }
+   let Ok(callee) = ix.func(resolved) else {
+      return false;
+   };
+   let steps = callee.steps();
+   steps.len() == 1
+      && matches!(steps[0].op, Op::Branch(dest) | Op::Call(dest) if dest == want)
+}
+
+/// Locates `SidebarItem::Custom(AnyElement)` by finding `Vec<SidebarItem>::push`
+/// sites immediately after a `Div::into_any` call that write a small tag at
+/// `entry + 0` and 32 bytes of `AnyElement` at `entry + offset`.
+fn sidebar_custom(
+   ix: &Index<'_>,
+   sidebar: &Func<'_>,
+   steps: &[Step],
+   rows: &SidebarRows,
+   inline: &HashMap<usize, isize>,
+   separator: u32,
+) -> Option<SidebarCustom> {
+   const WINDOW: usize = 28;
+   let div_into_any = crate::locate::gpui::gpui(ix).ok()?.div_into_any;
+   let entry_arg = ix.isa.arg(1)?;
+   let entry_size = match rows.push {
+      VecPush::Function { size, .. } | VecPush::Inline { size, .. } => size,
+   };
+
+   let mut last_into_any: Option<usize> = None;
+   let mut tag_stores: HashMap<isize, Option<u64>> = HashMap::new();
+   // Stack byte offset -> (step index, byte width) for recent payload writes.
+   let mut payload_writes: HashMap<isize, (usize, u8)> = HashMap::new();
+   let mut found = Vec::new();
+
+   flow::walk(ix.isa, steps, |index, step, regs| {
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } => {
+            if let Val::Stack(base) = regs[usize::from(base)] {
+               let slot = base + offset;
+               if size == 4 {
+                  tag_stores.insert(slot, flow::imm_of(value, regs));
+               }
+               if size >= 8 {
+                  payload_writes.insert(slot, (index, size));
+               }
+            }
+            return;
+         },
+         Op::StorePair { base, offset, size, .. }
+         | Op::VecStorePair { base, offset, size, .. } => {
+            if let Val::Stack(base) = regs[usize::from(base)] {
+               payload_writes.insert(base + offset, (index, size));
+               payload_writes.insert(base + offset + isize::from(size), (index, size));
+            }
+            return;
+         },
+         Op::VecStore { base, offset, size, .. } => {
+            if let Val::Stack(base) = regs[usize::from(base)] {
+               payload_writes.insert(base + offset, (index, size));
+            }
+            return;
+         },
+         Op::Call(target) if calls_target(ix, sidebar, target, div_into_any) => {
+            last_into_any = Some(index);
+            return;
+         },
+         _ => {},
+      }
+
+      let entry = match (step.op, rows.push) {
+         (Op::Call(target), VecPush::Function { push, .. })
+            if sidebar.through_outlined(target) == Some(push) =>
+         {
+            regs[usize::from(entry_arg)]
+         },
+         _ if inline.contains_key(&index) => Val::Stack(inline[&index]),
+         _ => return,
+      };
+      let Some(into_any_at) = last_into_any else {
+         return;
+      };
+      if index.saturating_sub(into_any_at) > WINDOW {
+         return;
+      }
+      let Val::Stack(slot) = entry else {
+         return;
+      };
+      let Some(tag) = tag_stores
+         .get(&slot)
+         .copied()
+         .flatten()
+         .filter(|&val| val < 32)
+         .and_then(|val| u32::try_from(val).ok())
+         .filter(|&val| val != separator)
+      else {
+         return;
+      };
+      if let Some(offset) = any_element_offset(&payload_writes, slot, entry_size, into_any_at) {
+         found.push(SidebarCustom { tag, offset });
+      }
+   });
+   found.sort_unstable_by_key(|c| (c.tag, c.offset));
+   found.dedup();
+   (found.len() == 1).then(|| found[0])
+}
+
+/// Finds the offset (`+8` or `+16`) inside a `SidebarItem` stack slot where a
+/// full 32-byte `AnyElement` was written after `into_any_at`.
+fn any_element_offset(
+   payload_writes: &HashMap<isize, (usize, u8)>,
+   slot: isize,
+   entry_size: usize,
+   into_any_at: usize,
+) -> Option<usize> {
+   const ANY_SIZE: usize = 32;
+   for off in [8usize, 16usize] {
+      if off + ANY_SIZE > entry_size {
+         continue;
+      }
+      let start = slot + isize::try_from(off).ok()?;
+      let has_16 = [0isize, 16].into_iter().all(|delta| {
+         payload_writes
+            .get(&(start + delta))
+            .is_some_and(|&(at, sz)| at > into_any_at && sz >= 16)
+      });
+      let has_8 = [0isize, 8, 16, 24].into_iter().all(|delta| {
+         payload_writes
+            .get(&(start + delta))
+            .is_some_and(|&(at, sz)| at > into_any_at && sz >= 8)
+      });
+      if has_16 || has_8 {
+         return Some(off);
+      }
+   }
+   None
 }
 
 /// `(entry, list)`, the frame slots of the entry every category constructor

@@ -271,6 +271,9 @@ struct Group {
    /// The inlined push and the `Vec`'s offset from the category entry, where
    /// the sidebar has no push to hook.
    inline:    Option<(VecPusher, isize)>,
+   /// `SidebarItem::Custom(AnyElement)` layout for the native expandable
+   /// sub-navigation rail under the Sunbird row.
+   custom:    Option<locate::SidebarCustom>,
 }
 
 pub fn has_sidebar_pages() -> bool {
@@ -520,6 +523,7 @@ fn sidebar_group(
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
       // SAFETY: the push the locator decoded in this image.
       inline: group.list.map(|list| (unsafe { VecPusher::new(rows.push) }, list)),
+      custom: group.custom,
    })
 }
 
@@ -1073,11 +1077,48 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
          (group.heading)(entry.as_mut_ptr(), &raw const heading);
          push.push(list, entry.as_mut_ptr());
       }
-      // Each click selects its tab by position in `ALL`, so a hidden tab is
-      // skipped only after the zip.
-      for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
-         if tab.shown() {
-            push_page(push, list, rows, tab, icon, click);
+      let expanded = group.custom.filter(|custom| {
+         custom.offset + std::mem::size_of::<gpui::RawAnyElement>() <= MAX_ENTRY
+            && gpui::supports_accessories()
+            && crate::modal::listens()
+      });
+      if let Some(custom) = expanded {
+         // Native expandable sidebar row matching Discord's Notifications /
+         // Voice & Video pattern: one top-level "Sunbird" row, expanding its
+         // vertical sub-navigation rail while Sunbird is selected.
+         push_page(
+            push,
+            list,
+            rows,
+            Tab::General,
+            group.icons[0],
+            &group.clicks[0],
+            true,
+         );
+         if OPEN.load(Ordering::Acquire)
+            && let Some(any) = gpui::build_sidebar_subnav(&SUBNAV_CLICK_VTBL)
+         {
+            let mut subnav = Scratch::<MAX_ENTRY>::zeroed();
+            subnav.put(0, custom.tag);
+            // SAFETY: `custom.offset + size_of::<RawAnyElement>() <= MAX_ENTRY`,
+            // and `push.push` transfers ownership of the `AnyElement` into
+            // Discord's sidebar `Vec`.
+            unsafe {
+               ptr::copy_nonoverlapping(
+                  (&raw const any).cast::<u8>(),
+                  subnav.as_mut_ptr().add(custom.offset),
+                  std::mem::size_of::<gpui::RawAnyElement>(),
+               );
+               push.push(list, subnav.as_mut_ptr());
+            }
+         }
+      } else {
+         // Each click selects its tab by position in `ALL`, so a hidden tab is
+         // skipped only after the zip.
+         for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+            if tab.shown() {
+               push_page(push, list, rows, tab, icon, click, false);
+            }
          }
       }
       // The decoded separator variant has only its tag.
@@ -1086,7 +1127,7 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
       // SAFETY: push moves the entry.
       unsafe { push.push(list, separator.as_mut_ptr()) };
    } else {
-      push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
+      push_page(push, list, rows, Tab::General, rows.icon, &rows.click, true);
    }
 }
 
@@ -1097,12 +1138,14 @@ fn push_page(
    tab: Tab,
    icon: u16,
    click: &RcFnVtbl,
+   root_highlight: bool,
 ) {
    let id = tab.id();
    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
    let closure = Scratch::<MAX_CLOSURE>::zeroed();
    let label = SharedString::from_static(tab.title());
-   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
+   let open = OPEN.load(Ordering::Acquire)
+      && (root_highlight || rows.group.is_none() || gpui::selected_tab() == tab);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
    // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
@@ -1121,6 +1164,41 @@ fn push_page(
       entry.put(rows.click_offset, ptr::from_ref(click));
       push.push(list, entry.as_mut_ptr());
    }
+}
+
+/// Zero-sized mouse-down listener for the expanded Sunbird sidebar sub-nav
+/// items; the 1-based `Tab::ALL` index rides in `data`.
+static SUBNAV_CLICK_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: gpui::noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     subnav_press as *const c_void,
+   call_mut:      subnav_press as *const c_void,
+   call:          subnav_press as *const c_void,
+   extra:         ptr::null(),
+};
+
+unsafe fn subnav_press(
+   data: *const u8,
+   event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE
+         && crate::double_click::primary_press(event)
+         && crate::modal::hovered(hitbox, window)
+      {
+         let idx = (data as usize).wrapping_sub(1);
+         if let Some(&tab) = Tab::ALL.get(idx) {
+            gpui::select_tab(tab);
+            open();
+            crate::modal::force_redraw();
+         }
+      }
+   });
 }
 
 unsafe extern "C" fn page_clicked<const PAGE: usize>(
