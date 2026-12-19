@@ -71,8 +71,9 @@ type OptimisticDeleteFn = unsafe extern "C" fn(
    a8: u64,
 ) -> u64;
 
-/// Six arguments up to build 2383, which adds a seventh. Passing it to older
-/// builds only hands them a stack slot they never read.
+/// Six arguments up to build 2383, seven from 2383, and eight from 2.0.101989
+/// (which passes `cx` in the 8th slot). Passing extra slots to older builds
+/// only hands them stack slots they never read.
 type BuildMessageBodyFn = unsafe extern "C" fn(
    msg: *const c_void,
    config: *mut c_void,
@@ -81,6 +82,7 @@ type BuildMessageBodyFn = unsafe extern "C" fn(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void;
 
 type RenderRowFn = unsafe extern "C" fn(
@@ -791,12 +793,13 @@ unsafe extern "C" fn build_body_detour(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, s3)) }
 }
 
 /// Runs `build` with the body text colors plugins asked for the message
@@ -1206,6 +1209,7 @@ mod arm64 {
       usize,
       usize,
       usize,
+      usize,
    ) -> Returned;
 
    /// What the builder leaves in `x0` and `x1`, passed back as is.
@@ -1239,10 +1243,11 @@ mod arm64 {
       a4: usize,
       a5: usize,
       a6: usize,
+      a7: usize,
    ) -> Returned {
       let orig = *BODY.get().expect("the detour only runs once BODY is set");
       // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6)) }
+      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6, a7)) }
    }
 
    /// The message the row renders, `row.rc -> Rc<Message>`, and its id.

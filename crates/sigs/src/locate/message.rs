@@ -242,6 +242,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x80..0x400;
+   const MAX_ARGS: usize = 8;
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
@@ -324,6 +325,13 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          }
       },
    );
+   if let Some(arity) = super::stack_arity(ix, &ix.func(hooked)?)
+      && arity > MAX_ARGS
+   {
+      return Err(format!(
+         "message body builder takes {arity} arguments, detour forwards {MAX_ARGS}"
+      ));
+   }
    Ok(MessageBody {
       func: hooked,
       message_id,
