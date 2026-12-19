@@ -554,17 +554,6 @@ impl Tab {
       }
    }
 
-   /// Label shown under the expanded Sunbird sidebar row, matching Discord's
-   /// native sub-navigation convention (`Overview`, etc.).
-   pub(crate) const fn subnav_label(self) -> &'static str {
-      match self {
-         Self::General => "Overview",
-         Self::Plugins => "Plugins",
-         Self::Catalog => "Discover",
-         Self::Themes => "Themes",
-      }
-   }
-
    /// Whether the tab is listed: Themes only while a theme plugin is on.
    pub(crate) fn shown(self) -> bool {
       self != Self::Themes || crate::looks::themes_shown()
@@ -583,6 +572,41 @@ impl Tab {
          Self::Themes => "sunbird-themes",
       }
    }
+}
+
+/// Sub-pages expanded under the `Sunbird` sidebar row, matching Discord's
+/// native settings sub-navigation (`Overview`, etc.).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SunbirdSection {
+   Overview,
+   Startup,
+   Developer,
+}
+
+impl SunbirdSection {
+   pub const ALL: [Self; 3] = [Self::Overview, Self::Startup, Self::Developer];
+
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Overview => "Overview",
+         Self::Startup => "Startup",
+         Self::Developer => "Developer",
+      }
+   }
+}
+
+pub fn selected_section() -> SunbirdSection {
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .sunbird_section
+}
+
+pub fn select_section(section: SunbirdSection) {
+   let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   ui.tab = Tab::General;
+   ui.sunbird_section = section;
+   ui.open_menu = None;
 }
 
 pub fn selected_tab() -> Tab {
@@ -616,6 +640,7 @@ enum OpenMenu {
 #[derive(Clone)]
 struct UiState {
    tab:                Tab,
+   sunbird_section:    SunbirdSection,
    filter:             PluginFilter,
    open_menu:          Option<OpenMenu>,
    #[cfg(any(windows, target_os = "linux"))]
@@ -663,6 +688,7 @@ impl Default for UiState {
    fn default() -> Self {
       Self {
          tab:                Tab::General,
+         sunbird_section:    SunbirdSection::Overview,
          filter:             PluginFilter::All,
          open_menu:          None,
          #[cfg(any(windows, target_os = "linux"))]
@@ -3577,15 +3603,15 @@ impl DesktopCompat {
 }
 
 /// Builds Discord's native-style expandable sub-navigation rail (`Overview`,
-/// `Plugins`, `Discover`, `Themes`) rendered directly beneath the selected
-/// `Sunbird` sidebar row via `SidebarItem::Custom(AnyElement)`.
+/// `Startup`, `Developer`) rendered directly beneath the selected `Sunbird`
+/// sidebar row via `SidebarItem::Custom(AnyElement)`.
 pub fn build_sidebar_subnav(on_click: &'static RcFnVtbl) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() || !crate::modal::listens() {
       return None;
    }
    let b = Builder::new(sym);
-   let current = selected_tab();
+   let current = selected_section();
    let mut list = b.v_stack(0.0);
    b.style_div(&mut list, |s| {
       s.length(s.at.size[0], W_FULL);
@@ -3595,11 +3621,8 @@ pub fn build_sidebar_subnav(on_click: &'static RcFnVtbl) -> Option<RawAnyElement
       s.length(s.at.padding[3], gpui_px(18.0));
    });
 
-   for (idx, tab) in Tab::ALL.into_iter().enumerate() {
-      if !tab.shown() {
-         continue;
-      }
-      let active = tab == current;
+   for (idx, section) in SunbirdSection::ALL.into_iter().enumerate() {
+      let active = section == current;
       let mut rail = b.raw_div();
       b.style_div(&mut rail, |s| {
          s.length(s.at.size[0], gpui_px(2.0));
@@ -3614,7 +3637,7 @@ pub fn build_sidebar_subnav(on_click: &'static RcFnVtbl) -> Option<RawAnyElement
 
       let color = if active { b.theme.text } else { b.theme.muted };
       let weight = active.then_some(chrome::WEIGHT_MEDIUM);
-      let label = b.text_line_weighted(tab.subnav_label(), color, chrome::TYPE_ROW, weight)?;
+      let label = b.text_line_weighted(section.label(), color, chrome::TYPE_ROW, weight)?;
 
       let mut row = b.h_row(12.0, false);
       b.style_div(&mut row, |s| {

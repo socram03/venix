@@ -280,6 +280,21 @@ pub fn has_sidebar_pages() -> bool {
    MODE.get() == Some(&Mode::Entry) && ROWS.get().is_some_and(|rows| rows.group.is_some())
 }
 
+/// Whether the sidebar renders Sunbird's expandable sub-navigation rail
+/// (`Overview` / `Startup` / `Developer`) under the `Sunbird` row.
+pub fn has_expandable_subnav() -> bool {
+   has_sidebar_pages()
+      && ROWS.get().is_some_and(|rows| {
+         rows.group.as_ref().is_some_and(|group| {
+            group.custom.is_some_and(|custom| {
+               custom.offset + std::mem::size_of::<gpui::RawAnyElement>() <= MAX_ENTRY
+            })
+         })
+      })
+      && gpui::supports_accessories()
+      && crate::modal::listens()
+}
+
 /// How Sunbird reaches its page on this build.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -1077,25 +1092,25 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
          (group.heading)(entry.as_mut_ptr(), &raw const heading);
          push.push(list, entry.as_mut_ptr());
       }
-      let expanded = group.custom.filter(|custom| {
+      let custom = group.custom.filter(|custom| {
          custom.offset + std::mem::size_of::<gpui::RawAnyElement>() <= MAX_ENTRY
             && gpui::supports_accessories()
             && crate::modal::listens()
       });
-      if let Some(custom) = expanded {
-         // Native expandable sidebar row matching Discord's Notifications /
-         // Voice & Video pattern: one top-level "Sunbird" row, expanding its
-         // vertical sub-navigation rail while Sunbird is selected.
-         push_page(
-            push,
-            list,
-            rows,
-            Tab::General,
-            group.icons[0],
-            &group.clicks[0],
-            true,
-         );
-         if OPEN.load(Ordering::Acquire)
+      // Each click selects its tab by position in `ALL`, so a hidden tab is
+      // skipped only after the zip. When `Sunbird` (`Tab::General`) is active,
+      // expand its native sub-navigation rail (`Overview` / `Startup` /
+      // `Developer`) directly beneath it, keeping `Plugins`, `Discover`, and
+      // `Themes` as sibling rows in the `SUNBIRD` category.
+      for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+         if !tab.shown() {
+            continue;
+         }
+         push_page(push, list, rows, tab, icon, click);
+         if tab == Tab::General
+            && OPEN.load(Ordering::Acquire)
+            && gpui::selected_tab() == Tab::General
+            && let Some(custom) = custom
             && let Some(any) = gpui::build_sidebar_subnav(&SUBNAV_CLICK_VTBL)
          {
             let mut subnav = Scratch::<MAX_ENTRY>::zeroed();
@@ -1112,14 +1127,6 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
                push.push(list, subnav.as_mut_ptr());
             }
          }
-      } else {
-         // Each click selects its tab by position in `ALL`, so a hidden tab is
-         // skipped only after the zip.
-         for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
-            if tab.shown() {
-               push_page(push, list, rows, tab, icon, click, false);
-            }
-         }
       }
       // The decoded separator variant has only its tag.
       let mut separator = Scratch::<MAX_ENTRY>::zeroed();
@@ -1127,7 +1134,7 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
       // SAFETY: push moves the entry.
       unsafe { push.push(list, separator.as_mut_ptr()) };
    } else {
-      push_page(push, list, rows, Tab::General, rows.icon, &rows.click, true);
+      push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
    }
 }
 
@@ -1138,14 +1145,12 @@ fn push_page(
    tab: Tab,
    icon: u16,
    click: &RcFnVtbl,
-   root_highlight: bool,
 ) {
    let id = tab.id();
    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
    let closure = Scratch::<MAX_CLOSURE>::zeroed();
    let label = SharedString::from_static(tab.title());
-   let open = OPEN.load(Ordering::Acquire)
-      && (root_highlight || rows.group.is_none() || gpui::selected_tab() == tab);
+   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
    // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
@@ -1192,8 +1197,8 @@ unsafe fn subnav_press(
          && crate::modal::hovered(hitbox, window)
       {
          let idx = (data as usize).wrapping_sub(1);
-         if let Some(&tab) = Tab::ALL.get(idx) {
-            gpui::select_tab(tab);
+         if let Some(&section) = gpui::SunbirdSection::ALL.get(idx) {
+            gpui::select_section(section);
             open();
             crate::modal::force_redraw();
          }
@@ -1207,7 +1212,12 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
-   gpui::select_tab(Tab::ALL[PAGE]);
+   let tab = Tab::ALL[PAGE];
+   if tab == Tab::General {
+      gpui::select_section(gpui::SunbirdSection::Overview);
+   } else {
+      gpui::select_tab(tab);
+   }
    open();
    // The Settings redraw target is the page body's view, and the header
    // showing the tab's title is Discord's own.
