@@ -389,9 +389,9 @@ fn waiting_pill(waiting: usize) -> Option<RawDiv> {
    gpui::style_div(&mut pill, |s| {
       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(2.0));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
-      s.lengths(&s.at.corner_radii, gpui_px(10.0));
+      s.lengths(&s.at.corner_radii, gpui_px(gpui::chrome::RADIUS_PILL));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, None));
+      s.hsla(s.at.border_color, gpui::chrome::Theme::live().border_subtle());
       s.solid_background(surface());
    });
    // An empty first child pushes the pill to the right.
@@ -446,12 +446,9 @@ fn compact_toast(id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> 
    let mut card = gpui::v_stack(6.0)?;
    gpui::style_div(&mut card, |s| {
       s.pad_xy(12.0, 8.0);
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, gpui_px(gpui::chrome::RADIUS_CARD));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, Some(0.45)),
-      );
+      s.hsla(s.at.border_color, gpui::chrome::Theme::live().border_subtle());
       s.solid_background(surface());
    });
    card = gpui::push_div(card, row);
@@ -518,12 +515,9 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
    let mut card = gpui::v_stack(12.0)?;
    gpui::style_div(&mut card, |s| {
       s.lengths(&s.at.padding, gpui_px(16.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.corner_radii, gpui_px(gpui::chrome::RADIUS_CARD));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, Some(0.5)),
-      );
+      s.hsla(s.at.border_color, gpui::chrome::Theme::live().border_subtle());
       s.solid_background(surface());
    });
    card = gpui::push_div(card, heading);

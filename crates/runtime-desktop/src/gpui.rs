@@ -63,7 +63,7 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
-mod plugin_page;
+pub mod plugin_page;
 mod plugins;
 mod themes;
 
@@ -1721,9 +1721,18 @@ impl Builder {
       if let Some(label) = self.text_line(chosen, text, 15.0) {
          picker = self.push_div(picker, label);
       }
-      let chevron = if open { "\u{25b4}" } else { "\u{25be}" };
-      if let Some(chevron) = self.text_line(chevron, muted, 14.0) {
-         picker = self.push_div(picker, chevron);
+      // The chevron Discord's own select draws, so a multi-select beside a
+      // native select looks the same.
+      let icon = if open { "icons/ChevronSmallUp.svg" } else { "icons/ChevronSmallDown.svg" };
+      let drawn = SVG.get().is_some_and(|svgs| {
+         let mut chevron = svg_icon(self, svgs, icon, gpui_px(20.0), muted);
+         self.push_any(&mut picker, &mut chevron)
+      });
+      if !drawn {
+         let glyph = if open { "\u{25b4}" } else { "\u{25be}" };
+         if let Some(chevron) = self.text_line(glyph, muted, 14.0) {
+            picker = self.push_div(picker, chevron);
+         }
       }
       let picker = clickable(picker, None);
       if !open {

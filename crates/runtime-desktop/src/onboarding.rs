@@ -94,7 +94,7 @@ fn spec() -> PageModalSpec {
          ModalSection::Text {
             title: None,
             text:  "Sunbird is running inside Discord. Choose how it starts; you can change this \
-                    any time in User Settings -> Sunbird -> General."
+                    any time in User Settings -> Sunbird."
                .to_owned(),
          },
          switch(
