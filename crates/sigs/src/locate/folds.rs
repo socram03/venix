@@ -10,6 +10,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Step,
       Value,
@@ -19,6 +20,13 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       off_stack,
       regs_of,
       rows::hookable,
@@ -41,8 +49,12 @@ const GROUP: [isize; 4] = [0, 8, 0x10, 0x18];
 pub const NONE: u8 = 0xFF;
 /// Which argument of the row is its group.
 const GATE: usize = 2;
-/// How many arguments the row takes.
-const ROW_ARGS: usize = 5;
+/// 101989 appends a sixth integer slot to the Win64 row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RowArgs {
+   Five,
+   Six,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Folds {
@@ -54,8 +66,9 @@ pub struct Folds {
    /// The word of a message that is all ones unless it starts something, like
    /// a summary, that a group can't reach across.
    pub start:    usize,
-   /// `row(_, _, &group, u32, u32)`.
+   /// `row(_, _, &group, u32, u32[, extra])`.
    pub row:      usize,
+   pub row_args: RowArgs,
    /// The first message's id in the row's group.
    pub first:    usize,
    /// The row's call of `label(out, kind: u8, count, authors, len) -> out`,
@@ -86,23 +99,31 @@ pub fn folds(ix: &Index<'_>) -> Found<Folds> {
          label.at
       ));
    }
-   // System V passes all of them in registers.
-   let on_stack = ix.isa.arg(ROW_ARGS - 1).is_none().then_some(ROW_ARGS);
-   let args = stack_arity(ix, &row);
-   if args != on_stack {
-      return Err(format!("the folded row takes {args:?} arguments"));
-   }
+   let row_args = row_signature(ix.isa, stack_arity(ix, &row))?;
+   crate::locate::entry_hookable(ix, row.start)?;
+   Abi::plain(&[Ptr, Ptr, Ptr, Scalar, Scalar]).check(ix, "folded row", row.start)?;
    let (kept, revision) = kept(ix, group)?;
    Ok(Folds {
       group,
       id,
       start,
       row: row.start,
+      row_args,
       first: first(ix, &steps, at)?,
       label: label.at,
       kept,
       revision,
    })
+}
+
+fn row_signature(isa: Isa, slots: Option<usize>) -> Found<RowArgs> {
+   match (isa, slots) {
+      (Isa::X86_64 { win64: true }, Some(6)) => Ok(RowArgs::Six),
+      (Isa::X86_64 { win64: true }, Some(5)) | (Isa::X86_64 { win64: false }, None) => {
+         Ok(RowArgs::Five)
+      },
+      _ => Err(format!("the folded row takes {slots:?} arguments")),
+   }
 }
 
 /// The grouping function, and a message's id and start in it.
@@ -330,4 +351,25 @@ fn first(ix: &Index<'_>, steps: &[Step], label: usize) -> Found<usize> {
       }
    }
    usize::try_from(only(found, "folded row's first message")?).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Isa,
+      RowArgs,
+      row_signature,
+   };
+
+   #[test]
+   fn only_known_folded_row_signatures_are_accepted() {
+      let windows = Isa::X86_64 { win64: true };
+      let sysv = Isa::X86_64 { win64: false };
+      assert_eq!(row_signature(windows, Some(5)), Ok(RowArgs::Five));
+      assert_eq!(row_signature(windows, Some(6)), Ok(RowArgs::Six));
+      assert!(row_signature(windows, None).is_err());
+      assert!(row_signature(windows, Some(7)).is_err());
+      assert_eq!(row_signature(sysv, None), Ok(RowArgs::Five));
+      assert!(row_signature(sysv, Some(6)).is_err());
+   }
 }

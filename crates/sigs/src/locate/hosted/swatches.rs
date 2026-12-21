@@ -10,12 +10,23 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Reg,
       Value,
-      flow::Val,
+      flow::{
+         self,
+         Val,
+      },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       arg_offset,
       hosted::{
          anchored_calls,
@@ -25,6 +36,7 @@ use crate::{
       },
       regs_of,
       seeded_steps,
+      stack_arity,
    },
 };
 
@@ -44,10 +56,10 @@ const CUSTOM: usize = 8;
 /// return slot first.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ColorSwatches {
-   /// `new(sret, id ptr, id len, default, &Vec<u32>, value)`: the id as a
-   /// `&'static str`, then the default swatch's color, the presets (moved in)
-   /// and the picked color, each as 0xRRGGBB.
+   /// `new(sret, id, default, &Vec<u32>, value)`. The id is either the
+   /// two words of a static str or a single pointer to a moved `SharedString`.
    pub new:        usize,
+   pub shared_id:  bool,
    /// `into_any_element(sret, &self, &Location)`.
    pub into_any:   usize,
    pub size:       usize,
@@ -76,9 +88,7 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    }
    let new = anchored_new(&calls, hit, ANCHOR)?;
    let (into_any, size) = crate::locate::fields::into_any(ix, "color::ColorSwatches")?;
-   if extent(ix, new, 8)? != size {
-      return Err("ColorSwatches constructor and element sizes differ".to_owned());
-   }
+   let store_size = extent(ix, new, 8)?;
    let (picker, ..) = anchored_calls(ix, b"clips-editor-custom-color-picker")?;
    let mut found = Vec::new();
    for wrap in ix.func(into_any)?.flat_callers() {
@@ -101,11 +111,16 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
          if let Some(fields) = fields(ix, near, size)
             && let Some(actions) = closures(ix, near, picker.start)
          {
-            found.push((fields, actions));
+            let constructor = if store_size == size {
+               new
+            } else {
+               clips_constructor(ix, near, new, store_size, size)?
+            };
+            found.push((constructor, fields, actions));
          }
       }
    }
-   let ((flag, custom), (on_change, popout, on_open, has_popout)) =
+   let (new, (flag, custom), (on_change, popout, on_open, has_popout)) =
       crate::only(found, "ColorSwatches setters")?;
    let mut spans = [
       (flag, 1),
@@ -127,6 +142,7 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    }
    Ok(Some(ColorSwatches {
       new,
+      shared_id: store_size != size,
       into_any,
       size,
       flag,
@@ -136,6 +152,52 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
       on_open,
       has_popout,
    }))
+}
+
+/// On Win64 101989 the store builds just the inner control. The clips
+/// editor converts its id with the same string builder, then constructs
+/// the full hosted element, copying the inner control into its return slot.
+fn clips_constructor(
+   ix: &Index<'_>,
+   near: &[usize],
+   store: usize,
+   inner: usize,
+   size: usize,
+) -> Found<usize> {
+   if !matches!(ix.isa, Isa::X86_64 { win64: true }) || inner >= size {
+      return Err("ColorSwatches constructor and element sizes differ".into());
+   }
+   let string = ix.func(store)?.call(0)?;
+   let candidates = near
+      .iter()
+      .enumerate()
+      .filter_map(|(i, &at)| {
+         let func = ix.func(at).ok()?;
+         if !near[..i].contains(&string.start)
+            || func.size() > MOST_BUILDER
+            || stack_arity(ix, &func) != Some(5)
+            || extent(ix, at, 8).ok()? != size
+         {
+            return None;
+         }
+         let steps = func.steps();
+         let id = ix.isa.slot_arg(0)?;
+         let len = ix.isa.arg(2)?;
+         // A SharedString's last word is copied into the id after its tag.
+         let takes_id = steps
+            .iter()
+            .take_while(|s| !flow::calls(s))
+            .any(|s| matches!(s.op, Op::Load { base, offset: 16, size: 8, .. } if base == id));
+         let copies_inner = steps.windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Imm { reg, value } if reg == len && value == inner as u64)
+               && flow::calls(&pair[1])
+         });
+         (takes_id && copies_inner).then_some(at)
+      })
+      .collect();
+   let new = crate::only(candidates, "hosted ColorSwatches constructor")?;
+   Abi::sret(&[Ptr, Scalar, Ptr, Scalar]).check(ix, "ColorSwatches", new)?;
+   Ok(new)
 }
 
 /// One setter takes a bool and one takes the tag and value of an optional RGB.

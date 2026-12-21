@@ -48,14 +48,6 @@ const DELETE: u64 = 12;
 /// ```
 pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    let (runner, shim) = command_runner(ix)?;
-   let in_context_menu = |run: usize| {
-      let menus = ix.source("chat/context_menu.rs");
-      item_sites(ix, run)
-         .into_iter()
-         .filter(|(builder, _)| menus.iter().any(|m| m.start == builder.start))
-         .map(|(builder, _)| builder.start)
-         .collect::<Vec<_>>()
-   };
    // 101557 also runs reply from a second closure, so the menu's item (or the
    // `chat/context_menu.rs` builder when 2.0.101989 outlines item naming into
    // a shared tail) picks between them.
@@ -78,7 +70,7 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
                .iter()
                .copied()
                .filter(|func| {
-                  handler(ix, func).is_ok_and(|run| !in_context_menu(run).is_empty())
+                  handler(ix, func).is_ok_and(|run| !context_builders(ix, run, id).is_empty())
                })
                .collect();
             if !by_menu.is_empty() {
@@ -112,8 +104,8 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    // confirm both handlers come from the same `chat/context_menu.rs` builder.
    let named_both = menu_item_runs(ix, b"reply", reply) && menu_item_runs(ix, b"edit", edit);
    if !named_both {
-      let reply_menus = in_context_menu(reply);
-      let edit_menus = in_context_menu(edit);
+      let reply_menus = context_builders(ix, reply, b"reply");
+      let edit_menus = context_builders(ix, edit, b"edit");
       if !reply_menus.iter().any(|m| edit_menus.contains(m)) {
          return Err(format!(
             "the menu's reply ({reply:#x}) and edit ({edit:#x}) items share no context_menu builder"
@@ -150,8 +142,23 @@ pub fn delete_command(ix: &Index<'_>) -> Found<DeleteCommand> {
          (callback, callback)
       },
    };
-   if !menu_item_runs(ix, b"delete", handler(ix, &callback)?) {
-      return Err("the menu's delete item does not run the delete command".to_owned());
+   let delete = handler(ix, &callback)?;
+   if !menu_item_runs(ix, b"delete", delete) {
+      // 101989 names the actions in a shared tail. Require the same menu
+      // that builds both independently identified pane actions.
+      if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+         return Err("the menu's delete item does not run the delete command".to_owned());
+      }
+      let pane = pane_commands(ix)?;
+      let reply = context_builders(ix, pane.reply, b"reply");
+      let edit = context_builders(ix, pane.edit, b"edit");
+      let menus = context_builders(ix, delete, b"delete");
+      if delete == pane.reply
+         || delete == pane.edit
+         || !menus.iter().any(|m| reply.contains(m) && edit.contains(m))
+      {
+         return Err("the menu's delete item does not run the delete command".to_owned());
+      }
    }
    let skip = ix.isa.arg(3).ok_or("no fourth argument register")?;
    let steps = via.flat_steps();
@@ -221,6 +228,21 @@ fn command_callback<'ix>(
       [func] => Ok(*func),
       funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
    }
+}
+
+/// A shared tail may hide an item's id, but an explicit id must agree.
+fn context_builders(ix: &Index<'_>, run: usize, expected: &[u8]) -> Vec<usize> {
+   let menus = ix.source("chat/context_menu.rs");
+   item_sites(ix, run)
+      .into_iter()
+      .filter(|(builder, _)| menus.iter().any(|m| m.start == builder.start))
+      .filter(|(builder, at)| {
+         item_id(ix, builder, *at)
+            .as_deref()
+            .is_none_or(|id| id == expected)
+      })
+      .map(|(builder, _)| builder.start)
+      .collect()
 }
 
 /// Whether some menu builds its item with id `id` around a click handler that

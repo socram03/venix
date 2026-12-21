@@ -30,11 +30,21 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
       Step,
+      Value,
       flow,
+      op::LogicOp,
+   },
+   locate::abi::{
+      Abi,
+      Arg::{
+         Ptr,
+         Scalar,
+      },
    },
    only,
 };
@@ -167,11 +177,73 @@ fn store(ix: &Index<'_>, reload: usize, client: usize) -> Found<Store> {
    ))
 }
 
+/// The store and folder pass through unchanged. The setter takes the
+/// complement of the open flag, which the wrapper also returns.
+fn forwards_inverted(ix: &Index<'_>, flip: &Func<'_>, setter: usize) -> bool {
+   let [Some(store), Some(folder), Some(open)] = [0, 1, 2].map(|i| ix.isa.arg(i)) else {
+      return false;
+   };
+   let steps = flip.steps();
+   let Some(call) = steps.iter().position(flow::calls) else {
+      return false;
+   };
+   let [.., invert, pass] = &steps[..call] else {
+      return false;
+   };
+   let Op::Logic {
+      op: LogicOp::Xor,
+      lhs,
+      dst,
+      src: Value::Imm(1),
+      size: 1,
+   } = invert.op
+   else {
+      return false;
+   };
+   let preserved = (1 << store) | (1 << folder);
+   let mut from_open = false;
+   flow::follow(ix.isa, &steps[..call], open, |s, holds| {
+      if s.at == invert.at {
+         from_open = holds(lhs);
+      }
+   });
+   from_open
+      && pass.op
+         == Op::Move {
+            dst: open,
+            src: dst,
+         }
+      && steps[call].op == Op::Call(setter)
+      && steps[..call].iter().all(|s| s.writes & preserved == 0)
+      && steps[call + 1..].iter().any(|s| {
+         s.op
+            == Op::Move {
+               dst: ix.isa.ret(),
+               src: dst,
+            }
+      })
+}
+
 /// The function that calls every one of `flip`'s callees but one.
 fn sibling(ix: &Index<'_>, flip: usize) -> Found<usize> {
    let callees = |func: &Func<'_>| func.calls().into_iter().collect::<BTreeSet<_>>();
-   let flips = callees(&ix.func(flip)?);
-   let first = ix.func(flip)?.call(0)?;
+   let wrapper = ix.func(flip)?;
+   let first = wrapper.call(0)?;
+   // In 101989 the click wrapper flips the boolean before calling the
+   // setter directly, then calls analytics with the original value.
+   if matches!(ix.isa, Isa::X86_64 { win64: true })
+      && let [set, report] = wrapper.calls()[..]
+      && set != report
+      && set == first.start
+      && forwards_inverted(ix, &wrapper, set)
+   {
+      if crate::locate::stack_arity(ix, &first).is_some() {
+         return Err("folder setter has extra arguments".into());
+      }
+      Abi::plain(&[Ptr, Scalar, Scalar]).check(ix, "folder setter", set)?;
+      return Ok(set);
+   }
+   let flips = callees(&wrapper);
    let found = first
       .flat_callers()
       .iter()

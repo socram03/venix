@@ -19,6 +19,8 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
+      flow,
    },
 };
 
@@ -78,6 +80,9 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
          Some([case(DOWN)?, case(UP)?, case(MOVE)?, case(WHEEL)?])
       })
       .collect::<Vec<_>>();
+   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      found.extend(tagged_cases(ix, &steps, first));
+   }
    if found.len() != 1 {
       return Err(format!("{} tables copy the mouse's position", found.len()));
    }
@@ -149,7 +154,56 @@ fn target(ix: &Index<'_>, func: &Func<'_>, table: usize, index: usize) -> Option
 /// to another and modifiers from the first.
 fn case(ix: &Index<'_>, steps: &[Step], start: usize) -> Option<Case> {
    let at = steps.iter().position(|step| step.at == start)?;
-   let steps = &steps[at..steps.len().min(at + CASE)];
+   copied(ix, &steps[at..steps.len().min(at + CASE)])
+}
+
+/// On 101989 the dispatcher branches separately for down, up and move.
+/// Each case still copies its payload then writes its original tag into
+/// the same output slot. Ignore tag stores with no preceding mouse copy.
+fn tagged_cases(ix: &Index<'_>, steps: &[Step], first: u32) -> Option<[Case; 4]> {
+   let mut slots = [const { None }; 4];
+   let mut output = None;
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Store {
+         value: Value::Imm(tag),
+         base,
+         offset,
+         size: 4,
+      } = step.op
+      else {
+         continue;
+      };
+      let Some(index) = tag
+         .checked_sub(u64::from(first))
+         .and_then(|n| usize::try_from(n).ok())
+      else {
+         continue;
+      };
+      let Some(slot) = [DOWN, UP, MOVE, WHEEL].iter().position(|&n| n == index) else {
+         continue;
+      };
+      let before = &steps[at.saturating_sub(CASE)..at];
+      let start = before
+         .iter()
+         .rposition(|s| {
+            matches!(s.op, Op::Jump(_) | Op::Branch(_) | Op::Ret)
+               || flow::calls(s)
+               || flow::jumps_away(s)
+         })
+         .map_or(0, |i| i + 1);
+      let Some(case) = copied(ix, &before[start..]) else {
+         continue;
+      };
+      if output.get_or_insert((base, offset)) != &(base, offset) || slots[slot].is_some() {
+         return None;
+      }
+      slots[slot] = Some(case);
+   }
+   let [down, up, moved, wheel] = slots;
+   Some([down?, up?, moved?, wheel?])
+}
+
+fn copied(ix: &Index<'_>, steps: &[Step]) -> Option<Case> {
    let (event, position, pointer) = steps.iter().enumerate().find_map(|(i, step)| {
       let Float::Load(load) = float(ix, step)? else {
          return None;

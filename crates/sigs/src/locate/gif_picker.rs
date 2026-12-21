@@ -21,7 +21,15 @@ use crate::{
       },
       op,
    },
-   locate::regs_of,
+   locate::{
+      abi::{
+         Abi,
+         Arg::Ptr,
+      },
+      arg_offset,
+      regs_of,
+      seeded_steps,
+   },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -391,24 +399,35 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
 ///
 /// Discord keeps them for the session under the locale and media format
 /// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
-/// picker's constructor and `gif_shared` call it, the only client GIF op with
-/// two callers that writes that miss.
+/// picker's constructor and `gif_shared` call it. The expression picker
+/// adds a third caller on 101989.
 pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
-   ix.source("client/src/ops/gif_picker.rs")
-      .filter(|func| func.callers().iter().count() == 2 && writes_miss(ix, func))
-      .one("GIF front page cache read")
-      .map(|func| func.start)
+   let read = ix
+      .source("client/src/ops/gif_picker.rs")
+      .filter(|func| {
+         let count = func.callers().len();
+         (count == 2 || (count == 3 && matches!(ix.isa, Isa::X86_64 { win64: true })))
+            && writes_miss(ix, func)
+      })
+      .one("GIF front page cache read")?;
+   // The format byte is an index into a static table. The compiler can
+   // encode that index as either register of the indexed load.
+   Abi::sret(&[Ptr]).check(ix, "GIF front page", read.start)?;
+   crate::locate::entry_hookable(ix, read.start)?;
+   Ok(read.start)
 }
 
 fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
    let mut miss = false;
-   flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+   let steps = seeded_steps(ix, func.steps(), &[(ix.isa.sret(), 0)]);
+   flow::walk(ix.isa, &steps, |_, step, regs| {
       if let Op::Store {
          value,
          offset: 0,
          size: 8,
-         ..
+         base,
       } = step.op
+         && arg_offset(regs[usize::from(base)]) == Some(0)
       {
          miss |= match value {
             crate::index::Value::Imm(imm) => imm == u64::MAX,
@@ -436,8 +455,8 @@ pub struct GifSearch {
 /// The picker's searches.
 ///
 /// The constructor reading the front page also runs the change handler, and
-/// the handler and `search` are the only callers of a task builder that loads
-/// the vtable of an async block in the picker's file.
+/// the handler and `search` share a task builder that loads the vtable of
+/// an async block in the picker's file.
 pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
    let front = gif_front_page(ix)?;
    let blocks = ix
@@ -482,11 +501,18 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
             .iter()
             .map(|func| func.start)
             .collect::<Vec<_>>();
-         if let [a, b] = from[..]
-            && near.contains(&a) != near.contains(&b)
+         let pair = match from.as_slice() {
+            &[a, b] if near.contains(&a) != near.contains(&b) => {
+               Some(if near.contains(&a) { (a, b) } else { (b, a) })
+            },
+            [_, _, _] if matches!(ix.isa, Isa::X86_64 { win64: true }) => {
+               search_by_delay(ix, &from, &near, spawn.start)
+            },
+            _ => None,
+         };
+         if let Some((query_changed, search)) = pair
             && spawns(&spawn)
          {
-            let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
             found.insert((search, query_changed, spawn.start));
          }
       }
@@ -499,4 +525,67 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
          spawn,
       }
    })
+}
+
+/// 101989 also starts a delayed search when rendering. Only a category
+/// click passes the no-delay sentinel. The constructor runs the field
+/// handler, which passes the same finite delay as the third caller.
+fn search_by_delay(
+   ix: &Index<'_>,
+   from: &[usize],
+   near: &[usize],
+   spawn: usize,
+) -> Option<(usize, usize)> {
+   let delay = usize::from(ix.isa.arg(1)?);
+   let mut calls = Vec::new();
+   for &caller in from {
+      let steps = ix.func(caller).ok()?.steps();
+      let regs = regs_of(ix, &steps);
+      for (step, state) in steps.iter().zip(regs) {
+         if step.op == Op::Call(spawn) {
+            let Val::Imm(value) = state[delay] else {
+               return None;
+            };
+            calls.push((value, caller));
+         }
+      }
+   }
+   delayed_pair(calls.try_into().ok()?, near)
+}
+
+fn delayed_pair(mut calls: [(u64, usize); 3], near: &[usize]) -> Option<(usize, usize)> {
+   calls.sort_unstable();
+   let [(a, first), (b, second), (sentinel, search)] = calls;
+   if first == second
+      || first == search
+      || second == search
+      || a != b
+      || b >= sentinel
+      || sentinel != u64::from(u32::MAX)
+      || near.contains(&search)
+   {
+      return None;
+   }
+   match (near.contains(&first), near.contains(&second)) {
+      (true, false) => Some((first, search)),
+      (false, true) => Some((second, search)),
+      _ => None,
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::delayed_pair;
+
+   #[test]
+   fn only_one_delayed_caller_belongs_to_the_picker_constructor() {
+      let fast = u64::from(u32::MAX);
+      let calls = [(fast, 1), (250, 3), (250, 2)];
+      assert_eq!(delayed_pair(calls, &[2]), Some((2, 1)));
+      assert_eq!(delayed_pair(calls, &[3]), Some((3, 1)));
+      assert_eq!(delayed_pair(calls, &[2, 3]), None);
+      assert_eq!(delayed_pair(calls, &[1, 2]), None);
+      assert_eq!(delayed_pair([(fast, 1), (251, 3), (250, 2)], &[2]), None);
+      assert_eq!(delayed_pair([(300, 1), (250, 3), (250, 2)], &[2]), None);
+   }
 }

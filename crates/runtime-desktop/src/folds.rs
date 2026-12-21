@@ -37,6 +37,7 @@ use phoenix_runtime::{
 use phoenix_sigs::locate::folds::{
    Folds,
    NONE,
+   RowArgs,
 };
 
 use crate::gpui::SharedString;
@@ -61,14 +62,11 @@ struct Label {
 
 type Message = *const u8;
 type GroupFn = unsafe extern "C" fn(*mut Group, *const Message, usize, usize) -> *mut Group;
-/// The last two are narrow integers, handed on whole.
-type RowFn = unsafe extern "C" fn(
-   *mut c_void,
-   *mut c_void,
-   *const u8,
-   std::mem::MaybeUninit<usize>,
-   std::mem::MaybeUninit<usize>,
-) -> *mut c_void;
+/// Pass narrow arguments through without reading their upper bytes.
+type Slot = std::mem::MaybeUninit<usize>;
+type RowFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, Slot, Slot) -> *mut c_void;
+type RowSixFn =
+   unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, Slot, Slot, Slot) -> *mut c_void;
 type LabelFn = unsafe extern "C" fn(*mut Label, u8, usize, *const c_void, usize) -> *mut Label;
 
 type MessagesFn = unsafe extern "C" fn(*const c_void, *const c_void) -> *mut u64;
@@ -88,6 +86,7 @@ struct Fold {
 static FOUND: OnceLock<Folds> = OnceLock::new();
 static GROUP: OnceLock<GroupFn> = OnceLock::new();
 static ROW: OnceLock<RowFn> = OnceLock::new();
+static ROW_SIX: OnceLock<RowSixFn> = OnceLock::new();
 static LABEL: OnceLock<LabelFn> = OnceLock::new();
 static MESSAGES: OnceLock<MessagesFn> = OnceLock::new();
 static FOLDS: RwLock<Vec<Fold>> = RwLock::new(Vec::new());
@@ -118,28 +117,27 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: runs from `prepare` before Discord's threads; the locator checked
    // each function's arguments against these types, and each detour waits for
    // its original before forwarding.
-   let (label, row) = unsafe {
-      (
-         crate::hook_call::<LabelFn>(
-            image,
-            found.label,
-            label as *const () as usize,
-            "folded messages' text",
-         ),
-         crate::hook::<RowFn>(
-            image,
-            found.row,
-            row as *const () as usize,
-            "folded messages' row",
-         ),
-      )
+   let row_ready = unsafe {
+      if let Some(orig) = crate::hook_call::<LabelFn>(
+         image,
+         found.label,
+         label as *const () as usize,
+         "folded messages' text",
+      ) {
+         let _ = LABEL.set(orig);
+      }
+      let what = "folded messages' row";
+      match found.row_args {
+         RowArgs::Five => {
+            crate::hook::<RowFn>(image, found.row, row as *const () as usize, what)
+               .is_some_and(|orig| ROW.set(orig).is_ok())
+         },
+         RowArgs::Six => {
+            crate::hook::<RowSixFn>(image, found.row, row_six as *const () as usize, what)
+               .is_some_and(|orig| ROW_SIX.set(orig).is_ok())
+         },
+      }
    };
-   if let Some(label) = label {
-      let _ = LABEL.set(label);
-   }
-   if let Some(row) = row {
-      let _ = ROW.set(row);
-   }
    for &site in &found.kept {
       // SAFETY: as above, every one of them calling the same function.
       if let Some(messages) = unsafe {
@@ -153,7 +151,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = MESSAGES.set(messages);
       }
    }
-   if LABEL.get().is_none() || ROW.get().is_none() || MESSAGES.get().is_none() {
+   if LABEL.get().is_none() || !row_ready || MESSAGES.get().is_none() {
       return;
    }
    // SAFETY: as above.
@@ -322,10 +320,29 @@ unsafe extern "C" fn row(
    a0: *mut c_void,
    a1: *mut c_void,
    gate: *const u8,
-   a3: std::mem::MaybeUninit<usize>,
-   a4: std::mem::MaybeUninit<usize>,
+   a3: Slot,
+   a4: Slot,
 ) -> *mut c_void {
    let original = *ROW.wait();
+   // SAFETY: the five-argument entry forwards the row's original group and
+   // slots.
+   unsafe { draw_row(gate, || original(a0, a1, gate, a3, a4)) }
+}
+
+unsafe extern "C" fn row_six(
+   a0: *mut c_void,
+   a1: *mut c_void,
+   gate: *const u8,
+   a3: Slot,
+   a4: Slot,
+   a5: Slot,
+) -> *mut c_void {
+   let original = *ROW_SIX.wait();
+   // SAFETY: this detour is installed only for the six-argument Win64 entry.
+   unsafe { draw_row(gate, || original(a0, a1, gate, a3, a4, a5)) }
+}
+
+unsafe fn draw_row(gate: *const u8, draw: impl FnOnce() -> *mut c_void) -> *mut c_void {
    let first = ACTIVE
       .load(Ordering::Acquire)
       .then(|| FOUND.get())
@@ -335,8 +352,7 @@ unsafe extern "C" fn row(
          unsafe { gate.add(found.first).cast::<u64>().read_unaligned() }
       });
    let outer = DRAWN.replace(first);
-   // SAFETY: forwards Discord's arguments.
-   let ret = unsafe { original(a0, a1, gate, a3, a4) };
+   let ret = draw();
    DRAWN.set(outer);
    ret
 }
