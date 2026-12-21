@@ -164,6 +164,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
    },
 };
 
@@ -585,7 +586,7 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "access gate",
       families: DESKTOP,
-      run:      |ix| access_gate(ix).map(|func| format!("{func:?}")),
+      run:      |ix| access_gate(ix).map(|found| format!("{found:?}")),
    },
    Locator {
       name:     "access evaluator",
@@ -2305,13 +2306,55 @@ pub fn windows_restart_script(image: &Image<'_>) -> Found<RestartScript> {
    })
 }
 
+/// The `ClientAccessGate` read the runtime makes answer "no gate", and how it
+/// answers: the gate enum in the return register, or 2.0.101989's `Gate`
+/// struct through the hidden return slot.
+#[derive(Clone, Copy)]
+pub enum GateRead<'ix> {
+   /// Answers the gate enum in the return register.
+   Register(Func<'ix>),
+   /// Answers a `Gate` struct through the hidden return slot.
+   Slot(Func<'ix>),
+}
+
+impl GateRead<'_> {
+   /// The function the runtime writes its "no gate" answer over.
+   #[must_use]
+   pub const fn func(&self) -> Func<'_> {
+      match *self {
+         Self::Register(func) | Self::Slot(func) => func,
+      }
+   }
+}
+
+impl std::fmt::Debug for GateRead<'_> {
+   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      match self {
+         Self::Register(func) => write!(f, "{func:?}"),
+         Self::Slot(func) => write!(f, "{func:?} through the return slot"),
+      }
+   }
+}
+
 /// The `ClientAccessGate` read the runtime makes answer "no gate".
 ///
 /// The blocked page calls the `signed_in && access(..) != 2` stub, whose first
 /// call is the read, and then the read itself. Builds since 2.0.101334 inline
 /// the stub's `!= 2` test into the page, leaving the read as the call whose
 /// result the page compares with 2; [`gate_read_by_cmp`] catches that form.
-pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+/// 2.0.101989 hands the page its gate as an argument and reads it in
+/// `client_access.rs` instead, answering a `Gate` struct through the hidden
+/// return slot; [`gate_read_by_slot`] catches that form.
+pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<GateRead<'ix>> {
+   gate_read_from_page(ix).or_else(|from_page| {
+      gate_read_by_slot(ix).map_err(|from_slot| format!("{from_page}; {from_slot}"))
+   })
+}
+
+/// The read the blocked page reaches itself, through the stub it calls or the
+/// `!= 2` test it inlines. 2.0.101989's page takes its gate as an argument, so
+/// this misses it and [`gate_read_by_slot`] takes over.
+fn gate_read_from_page<'ix>(ix: &'ix Index<'ix>) -> Found<GateRead<'ix>> {
    const STUB: usize = 64;
 
    let page = ix
@@ -2328,7 +2371,87 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       })
       .collect::<Vec<Func<'ix>>>();
 
-   crate::one("access gate read", &reads).or_else(|_| gate_read_by_cmp(ix, &page))
+   crate::one("access gate read", &reads)
+      .or_else(|_| gate_read_by_cmp(ix, &page))
+      .map(GateRead::Register)
+}
+
+/// The read 2.0.101989 moved into `client_access.rs`: the module's function
+/// answering a `Gate` struct through the hidden return slot, which its
+/// unsigned-in fast path fills with the "no gate" tag 2 and a zeroed rest.
+fn gate_read_by_slot<'ix>(ix: &'ix Index<'ix>) -> Found<GateRead<'ix>> {
+   let slot = ix.isa.sret();
+   let mut reads = ix
+      .source("ops-surfaces/src/client_access.rs")
+      .iter()
+      .filter(|func| answers_no_gate(ix.isa, &func.steps(), slot))
+      .copied()
+      .collect::<Vec<Func<'ix>>>();
+   reads.sort_unstable_by_key(|func| func.start);
+   reads.dedup_by_key(|func| func.start);
+
+   crate::one("access gate slot read", &reads).map(GateRead::Slot)
+}
+
+/// Whether `steps` answer "no gate" through the hidden return slot `slot`: the
+/// tag byte 2 stored to `[slot]` with the next field zeroed right after, the
+/// fast path every gate read leaves unsigned-in frames on.
+fn answers_no_gate(isa: Isa, steps: &[Step], slot: Reg) -> bool {
+   // The slot usually moves to a callee-saved register before it is filled.
+   let mut held = vec![slot];
+   for (at, step) in steps.iter().enumerate() {
+      match step.op {
+         Op::Move { dst, src } if held.contains(&src) => held.push(dst),
+         Op::Store {
+            base,
+            offset: 0,
+            size: 1,
+            ..
+         } if held.contains(&base) => {
+            if let Some(next) = steps.get(at + 1)
+               && matches!(
+                  next.op,
+                  Op::Store {
+                     base: same,
+                     offset: 8,
+                     size: 8,
+                     ..
+                  } if same == base
+               )
+               && stored(isa, steps, at) == Some(2)
+               && stored(isa, steps, at + 1) == Some(0)
+            {
+               return true;
+            }
+         },
+         _ => {},
+      }
+   }
+   false
+}
+
+/// The constant the store at `steps[at]` writes, when it writes one: x86-64
+/// spells it out, while arm64 materializes it in the step before or stores
+/// the zero register.
+fn stored(isa: Isa, steps: &[Step], at: usize) -> Option<u64> {
+   let Op::Store { value, .. } = steps[at].op else {
+      return None;
+   };
+   match value {
+      Value::Imm(written) => Some(written),
+      Value::Reg(reg) => {
+         if matches!(isa, Isa::Aarch64) && reg == 31 {
+            return Some(0);
+         }
+         match steps.get(at.checked_sub(1)?) {
+            Some(Step {
+               op: Op::Imm { reg: set, value },
+               ..
+            }) if *set == reg => Some(*value),
+            _ => None,
+         }
+      },
+   }
 }
 
 /// The gate read where the `access(..) != 2` test is inlined into the page:
@@ -2400,7 +2523,8 @@ pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       return x86_access_enforced(ix);
    }
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
-   if let Ok(first) = access_gate(ix).and_then(|read| read.call(0))
+   if let Ok(GateRead::Register(read)) = access_gate(ix)
+      && let Ok(first) = read.call(0)
       && enforced_shape(ix, &first.steps(), this)
    {
       return Ok(first);

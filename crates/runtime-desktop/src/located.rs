@@ -258,8 +258,21 @@ impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
    }
 }
 
-pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix| {
-   locate::access_gate(ix).map(|func| func.start)
+/// The gate read's site, and whether it answers a `Gate` struct through the
+/// hidden return slot instead of the gate enum in the return register.
+#[derive(Serialize, Deserialize)]
+pub struct AccessGate {
+   pub site: usize,
+   pub slot: bool,
+}
+
+pub static ACCESS_GATE: Locator<AccessGate> = Locator::new("locate::access_gate", |ix| {
+   locate::access_gate(ix).map(|found| {
+      AccessGate {
+         site: found.func().start,
+         slot: matches!(found, locate::GateRead::Slot(_)),
+      }
+   })
 });
 pub static BUILD_EXPIRY: Locator<BuildExpiry> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
