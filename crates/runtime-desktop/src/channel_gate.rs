@@ -571,7 +571,7 @@ pub fn check_on_start(home: &std::path::Path) {
          }
       },
       Startup::Untested { installed, pin } => {
-         if crate::discord_version::dismissed(home, &installed, &pin) {
+         if crate::discord_version::dismissed(home, &installed, &pins.tested()) {
             return;
          }
          log::warn!("prerelease discord check: running {installed}, tested with {pin}");

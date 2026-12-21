@@ -26,11 +26,16 @@ use std::{
    },
    time::{
       Duration,
+      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
 };
 
+use futures::{
+   FutureExt,
+   future::Either,
+};
 use phoenix_sigs::registry::EventId;
 use serde_json::{
    Value as Json,
@@ -44,7 +49,6 @@ use wasmtime::component::{
 
 use crate::{
    ButtonSpec,
-   Picker,
    Choice,
    Chosen,
    Control,
@@ -56,9 +60,11 @@ use crate::{
    PageControl,
    PanelButtonSpec,
    PanelSpec,
+   Picker,
    ProgressSpec,
    Setting,
    ShortcutSpec,
+   SoundSource,
    Tweak,
    UiRefusal,
    discord::{
@@ -66,6 +72,7 @@ use crate::{
       RequestAction,
    },
    gateway::{
+      Applied,
       Destination,
       Owner,
       SendAction,
@@ -98,6 +105,7 @@ use crate::{
             discord_write,
             gateway,
             gateway_send,
+            global_shortcuts,
             host,
             http,
             log as guest_log,
@@ -105,6 +113,7 @@ use crate::{
             native,
             rewrite,
             settings,
+            sounds,
             storage,
             stores,
             tweaks,
@@ -244,12 +253,28 @@ impl guest_log::Host for Guest {
 /// reads writes still queued and two writers never race on one file.
 #[derive(Default)]
 pub(crate) struct Stored {
-   values:  Option<BTreeMap<String, Box<RawValue>>>,
+   values:      Option<BTreeMap<String, Box<RawValue>>>,
    /// `values` changed since the writer last took them.
-   dirty:   bool,
-   writing: bool,
+   dirty:       bool,
+   writing:     bool,
    /// A write failed since the plugin last stored something.
-   failed:  bool,
+   failed:      bool,
+   /// Whether the plugin's last read failed, so it holds defaults: writes
+   /// wait for a read that succeeds, or they would replace the file with them.
+   last_read:   LastRead,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum LastRead {
+   #[default]
+   Read,
+   Failed,
+}
+
+impl LastRead {
+   const fn of<T, E>(read: &Result<T, E>) -> Self {
+      if read.is_ok() { Self::Read } else { Self::Failed }
+   }
 }
 
 static STORED: Mutex<BTreeMap<PathBuf, Weak<Mutex<Stored>>>> = Mutex::new(BTreeMap::new());
@@ -386,19 +411,28 @@ impl Guest {
 
 impl storage::Host for Guest {
    fn get(&mut self, key: String) -> Option<String> {
-      self
-         .with_stored(|values| values.get(&key).map(|value| value.get().to_owned()))
-         .ok()
-         .flatten()
+      let read = self.with_stored(|values| values.get(&key).map(|value| value.get().to_owned()));
+      lock(&self.plugin.stored).last_read = LastRead::of(&read);
+      read.ok().flatten()
    }
 
    fn set(&mut self, key: String, json: String) -> Result<(), storage::StorageError> {
+      if lock(&self.plugin.stored).last_read == LastRead::Failed {
+         return Err(storage::StorageError::Disk);
+      }
       let value = RawValue::from_string(json).map_err(|_| storage::StorageError::BadJson)?;
       self.with_stored(|values| values.insert(key, value))?;
       self.write_behind()
    }
 
    fn delete(&mut self, key: String) {
+      if lock(&self.plugin.stored).last_read == LastRead::Failed {
+         log::error!(
+            "[{}] storage: refusing delete after failed initial read",
+            self.plugin.name
+         );
+         return;
+      }
       if self.with_stored(|values| values.remove(&key).is_some()) == Ok(true)
          && let Err(err) = self.write_behind()
       {
@@ -407,9 +441,9 @@ impl storage::Host for Guest {
    }
 
    fn keys(&mut self) -> Vec<String> {
-      self
-         .with_stored(|values| values.keys().cloned().collect())
-         .unwrap_or_default()
+      let read = self.with_stored(|values| values.keys().cloned().collect());
+      lock(&self.plugin.stored).last_read = LastRead::of(&read);
+      read.unwrap_or_default()
    }
 }
 
@@ -419,59 +453,82 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
       Chosen::Switch(on) => settings::Value::Switch(*on),
       Chosen::Number(number) => settings::Value::Number(*number),
       Chosen::Text(text) => settings::Value::Text(text.clone()),
-      // WIT has no multiselect, so a list here was saved by a JS plugin of the same name.
+      // Keep the original callback signature. A multiselect reads through get-list.
       Chosen::List(_) => settings::Value::None,
    }
 }
 
-/// The setting as the platform's settings page shows it.
-#[must_use]
-pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
-   let control = match (&spec.kind, chosen) {
-      (settings::Kind::Switch(_), Some(Chosen::Switch(on))) => Control::Switch(*on),
-      (settings::Kind::Switch(switch), _) => Control::Switch(switch.default),
-      (settings::Kind::Text(_) | settings::Kind::Multiline(_), Some(Chosen::Text(text))) => {
-         Control::Text(text.clone())
-      },
-      (settings::Kind::Text(default) | settings::Kind::Multiline(default), _) => {
-         Control::Text(default.clone())
-      },
-      (settings::Kind::Secret(_), Some(Chosen::Text(text))) => Control::Secret(text.clone()),
-      (settings::Kind::Secret(default), _) => Control::Secret(default.clone()),
-      (settings::Kind::Select(select), chosen) => {
-         let chosen = match chosen {
-            Some(Chosen::Text(value))
-               if select.options.iter().any(|option| option.value == *value) =>
-            {
-               value.clone()
-            },
-            _ => select.default.clone(),
-         };
-         Control::Select {
-            options: select
-               .options
-               .iter()
-               .map(|option| {
-                  Choice {
-                     value: option.value.clone(),
-                     label: option.label.clone(),
+/// Both page imports become the same controls before a plugin reads its
+/// choices.
+#[derive(Clone)]
+pub(super) struct Definition {
+   pub(super) setting: Setting,
+   hold:               Option<settings::Hold>,
+}
+
+impl Definition {
+   fn new(field: settings::Field) -> Option<Self> {
+      use settings::{
+         FieldKind,
+         Kind,
+      };
+
+      let mut hold = None;
+      let multiline = matches!(field.kind, FieldKind::Basic(Kind::Multiline(_)));
+      let control = match field.kind {
+         FieldKind::Basic(kind) => {
+            match kind {
+               Kind::Switch(switch) => {
+                  hold = switch.holds;
+                  Control::Switch(switch.default)
+               },
+               Kind::Text(default) | Kind::Multiline(default) => Control::Text(default),
+               Kind::Secret(default) => Control::Secret(default),
+               Kind::Select(select) => {
+                  Control::Select {
+                     options: choices(select.options),
+                     chosen:  select.default,
                   }
-               })
-               .collect(),
-            chosen,
-         }
-      },
-      (settings::Kind::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
-      (settings::Kind::Number(default), _) => Control::Number(*default),
-      (settings::Kind::Button(_), _) => Control::Button,
-   };
-   Setting {
-      key: spec.key.clone(),
-      title: spec.title.clone(),
-      description: spec.description.clone(),
-      control,
-      multiline: matches!(spec.kind, settings::Kind::Multiline(_)),
+               },
+               Kind::Number(default) if default.is_finite() => Control::Number(default),
+               Kind::Number(_) => return None,
+               Kind::Button(_) => Control::Button,
+            }
+         },
+         FieldKind::Slider(slider) => {
+            Control::slider(slider.default, slider.min, slider.max, slider.step)?
+         },
+         FieldKind::Color(default) => Control::Color(crate::settings::color(&default)?),
+         FieldKind::Multiselect(list) => Control::multiselect(choices(list.options), &list.default),
+         FieldKind::Notice(danger) => Control::Notice { danger },
+      };
+      Some(Self {
+         setting: Setting {
+            key: field.key,
+            title: field.title,
+            description: field.description,
+            control,
+            multiline,
+         },
+         hold,
+      })
    }
+
+   pub(super) fn current(&self, chosen: &BTreeMap<String, Chosen>) -> Control {
+      self.setting.control.current(chosen.get(&self.setting.key))
+   }
+}
+
+fn choices(options: Vec<settings::Choice>) -> Vec<Choice> {
+   options
+      .into_iter()
+      .map(|choice| {
+         Choice {
+            value: choice.value,
+            label: choice.label,
+         }
+      })
+      .collect()
 }
 
 /// The keys shortcut `spec` listens for: the user's, or its default when
@@ -536,7 +593,23 @@ impl settings::Host for Guest {
    }
 
    fn define(&mut self, specs: Vec<settings::Spec>) {
-      *lock(&self.plugin.specs) = specs;
+      self.define_page(
+         specs
+            .into_iter()
+            .map(|spec| {
+               settings::Field {
+                  key:         spec.key,
+                  title:       spec.title,
+                  description: spec.description,
+                  kind:        settings::FieldKind::Basic(spec.kind),
+               }
+            })
+            .collect(),
+      );
+   }
+
+   fn define_page(&mut self, fields: Vec<settings::Field>) {
+      *lock(&self.plugin.specs) = fields.into_iter().filter_map(Definition::new).collect();
       self.plugin.redact_secrets();
       self.sync_holds();
       crate::refresh_settings();
@@ -548,25 +621,74 @@ impl settings::Host for Guest {
       crate::refresh_settings();
    }
 
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let value = match value {
+         settings::Value::Switch(on) => Chosen::Switch(on),
+         settings::Value::Text(text) => Chosen::Text(text),
+         settings::Value::Number(number) => Chosen::Number(number),
+         settings::Value::None => return false,
+      };
+      self.save_setting(key, value)
+   }
+
+   fn set_list(&mut self, key: String, values: Vec<String>) -> bool {
+      self.save_setting(key, Chosen::List(values))
+   }
+
+   fn get_list(&mut self, key: String) -> Option<Vec<String>> {
+      match self.setting(&key)? {
+         Control::Multi { chosen, .. } => Some(chosen),
+         _ => None,
+      }
+   }
+
    fn get(&mut self, key: String) -> settings::Value {
-      let Some(spec) = lock(&self.plugin.specs)
-         .iter()
-         .find(|spec| spec.key == key)
-         .cloned()
-      else {
+      let Some(control) = self.setting(&key) else {
          return settings::Value::None;
       };
-      let chosen = lock(&self.plugin.chosen).get(&key).cloned();
-      match setting_of(&spec, chosen.as_ref()).control {
+      match control {
          Control::Switch(on) => settings::Value::Switch(on),
-         Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
+         Control::Text(text) | Control::Secret(text) | Control::Color(text) => {
+            settings::Value::Text(text)
+         },
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
-         Control::Number(number) => settings::Value::Number(number),
+         Control::Number(number) | Control::Slider { value: number, .. } => {
+            settings::Value::Number(number)
+         },
          Control::Multi { .. }
          | Control::Button
          | Control::Notice { .. }
          | Control::Shortcut { .. } => settings::Value::None,
       }
+   }
+}
+
+impl Guest {
+   fn setting(&self, key: &str) -> Option<Control> {
+      let chosen = lock(&self.plugin.chosen);
+      lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+         .map(|spec| spec.current(&chosen))
+   }
+
+   fn save_setting(&self, key: String, value: Chosen) -> bool {
+      let value = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+         .and_then(|spec| spec.setting.control.accept(value));
+      let Some(value) = value else {
+         return false;
+      };
+      lock(&self.plugin.chosen).insert(key.clone(), value.clone());
+      // Saving takes the JS engine, whose holder may be waiting on this
+      // plugin.
+      let name = self.plugin.name.clone();
+      detach(move || {
+         crate::set_setting(&name, &key, value);
+         crate::refresh_settings();
+      });
+      true
    }
 }
 
@@ -750,14 +872,83 @@ impl Guest {
       json: String,
       target: Option<Destination>,
    ) -> Result<(), gateway::GatewayError> {
-      let id = crate::gateway::event(event).ok_or(gateway::GatewayError::NotInThisBuild)?;
-      serde_json::from_str::<Json>(&json).map_err(|_| gateway::GatewayError::BadJson)?;
-      let links = Links::scan(&json);
-      if self.plugin.permissions.foreign(&links, |_| false).is_some() {
-         return Err(gateway::GatewayError::Refused);
-      }
+      let id = self.queueable(event, &json).map_err(|err| {
+         match err {
+            rewrite::ApplyError::NotInThisBuild => gateway::GatewayError::NotInThisBuild,
+            rewrite::ApplyError::BadJson => gateway::GatewayError::BadJson,
+            _ => gateway::GatewayError::Refused,
+         }
+      })?;
       crate::gateway::enqueue_for(id, json, target);
       Ok(())
+   }
+
+   /// The event `json` may be fed to Phoenix as: one this build has, JSON,
+   /// and pointing only at hosts the plugin has a grant for.
+   fn queueable(&self, event: &str, json: &str) -> Result<EventId, rewrite::ApplyError> {
+      let id = crate::gateway::event(event).ok_or(rewrite::ApplyError::NotInThisBuild)?;
+      serde_json::from_str::<Json>(json).map_err(|_| rewrite::ApplyError::BadJson)?;
+      if self
+         .plugin
+         .permissions
+         .foreign(&Links::scan(json), |_| false)
+         .is_some()
+      {
+         return Err(rewrite::ApplyError::Refused);
+      }
+      Ok(id)
+   }
+}
+
+impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
+   async fn apply(
+      accessor: &Accessor<T, Self>,
+      event: String,
+      payloads: Vec<String>,
+   ) -> Vec<Result<(), rewrite::ApplyError>> {
+      let admitted = Instant::now();
+      let queued = accessor.with(|mut access| {
+         let guest = access.get();
+         payloads
+            .into_iter()
+            .map(|json| {
+               let id = guest.queueable(&event, &json)?;
+               Ok(crate::gateway::apply(id, json))
+            })
+            .collect::<Vec<_>>()
+      });
+      // An entry expires only when an event drains the queue, so a quiet
+      // gateway ends the wait here, a minute after the payloads were queued
+      // as `apply` promises.
+      let deadline = exec()
+         .map(|exec| exec.sleep(crate::gateway::QUEUE_TTL.saturating_sub(admitted.elapsed())))
+         .map(FutureExt::shared);
+      let answers = queued.into_iter().map(|queued| {
+         let deadline = deadline.clone();
+         async move {
+            let (entry, applied) = queued?;
+            let applied = match deadline {
+               Some(deadline) => {
+                  match futures::future::select(applied, deadline).await {
+                     Either::Left((applied, _)) => applied.ok(),
+                     // An entry already running is waited for, so Expired
+                     // always means it never runs.
+                     Either::Right((_, applied)) => {
+                        crate::gateway::give_up(entry);
+                        applied.await.ok()
+                     },
+                  }
+               },
+               None => applied.await.ok(),
+            };
+            match applied {
+               Some(Applied::Ran) => Ok(()),
+               Some(Applied::Rejected) => Err(rewrite::ApplyError::Rejected),
+               Some(Applied::Expired) | None => Err(rewrite::ApplyError::Expired),
+            }
+         }
+      });
+      futures::future::join_all(answers).await
    }
 }
 
@@ -1109,6 +1300,19 @@ impl Drop for SendHook {
    }
 }
 
+/// A message [`crate::local`] added for a plugin, deleted as the plugin drops it.
+pub struct LocalMessage {
+   target:  Destination,
+   channel: String,
+   id:      String,
+}
+
+impl Drop for LocalMessage {
+   fn drop(&mut self) {
+      let _ = crate::local::delete_for(&self.channel, &self.id, Some(self.target));
+   }
+}
+
 impl messages::Host for Guest {
    fn hook_send(&mut self, tag: u32) -> wasmtime::Result<Resource<SendHook>> {
       let id = next_id();
@@ -1126,6 +1330,122 @@ impl messages::Host for Guest {
 
    fn hook_sticker_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
       self.hook_picks(Picker::Sticker, tag)
+   }
+
+   fn is_preview(&mut self) -> bool {
+      PREVIEWING.get()
+   }
+
+   fn composer_text(&mut self) -> Option<String> {
+      if self.blocking {
+         return None;
+      }
+      crate::platform()?.composer_text()
+   }
+
+   fn show_local(
+      &mut self,
+      place: Place,
+      text: String,
+      author: String,
+   ) -> wasmtime::Result<Option<Resource<LocalMessage>>> {
+      let Some(channel) = place.channel.map(|id| id.to_string()) else {
+         return Ok(None);
+      };
+      // A composer has no source gateway event to identify a store among several.
+      let Some(front) = crate::account::current_user() else {
+         return Ok(None);
+      };
+      let target = Destination { front, store: None };
+      if !target.active() {
+         return Ok(None);
+      }
+      let guild = place.guild.map(|id| id.to_string());
+      let embeds = RawValue::from_string("[]".to_owned())?;
+      let options = crate::local::Options {
+         author_id: None,
+         username:  None,
+         avatar:    None,
+         bot:       true,
+         author:    &author,
+         guild_id:  guild.as_deref(),
+         embeds:    &embeds,
+      };
+      let Some(id) = crate::local::add_for(&channel, &text, &options, Some(target)) else {
+         return Ok(None);
+      };
+      Ok(Some(self.table.push(LocalMessage {
+         target,
+         channel,
+         id,
+      })?))
+   }
+}
+
+impl<T: Send> messages::HostWithStore<T> for HasSelf<Guest> {
+   async fn sent_as(accessor: &Accessor<T, Self>, place: Place, text: String) -> Option<String> {
+      if accessor.with(|mut access| access.get().blocking) {
+         return None;
+      }
+      let channel = place.channel?.to_string();
+      off_thread(&owner(accessor), move || rehearse_send(&channel, text))
+         .await
+         .flatten()
+   }
+}
+
+thread_local! {
+   // Blocking send and request hooks run on the calling thread.
+   #[cfg_attr(target_os = "android", allow(
+      clippy::missing_const_for_thread_local,
+      reason = "Android Clippy flags the already const thread-local initializer"
+   ))]
+   static PREVIEWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `text` sent in `channel` goes out as: past the send hooks, then as
+/// the message Discord would post past the request hooks. Blocks on each
+/// plugin with a hook, so call it off Discord's UI threads.
+#[must_use]
+pub fn rehearse_send(channel: &str, text: String) -> Option<String> {
+   PREVIEWING.set(true);
+   let result = preview_body(channel, text);
+   PREVIEWING.set(false);
+   result
+}
+
+fn preview_body(channel: &str, mut text: String) -> Option<String> {
+   #[derive(serde::Serialize)]
+   struct Draft<'a> {
+      content: &'a str,
+      nonce:   String,
+      tts:     bool,
+      flags:   u32,
+   }
+   #[derive(serde::Deserialize)]
+   struct Posted {
+      content: String,
+   }
+   if let Some(engine) = crate::engine() {
+      text = engine.with(|ctx| crate::js::messages::intercept_text(&ctx, channel, text))?;
+   }
+   let text = on_send(text, Some(channel))?;
+   let draft = serde_json::to_vec(&Draft {
+      content: &text,
+      nonce:   next_id().to_string(),
+      tts:     false,
+      flags:   0,
+   })
+   .ok()?;
+   let path = format!("/channels/{channel}/messages");
+   let posted = crate::discord::rehearse_request(&path, draft)?;
+   Some(serde_json::from_slice::<Posted>(&posted).ok()?.content)
+}
+
+impl messages::HostLocalMessage for Guest {
+   fn drop(&mut self, message: Resource<LocalMessage>) -> wasmtime::Result<()> {
+      self.table.delete(message)?;
+      Ok(())
    }
 }
 
@@ -1355,6 +1675,21 @@ impl discord::Host for Guest {
    ) -> wasmtime::Result<Resource<Interceptor>> {
       self.watch(tag, route, false, false)
    }
+
+   fn last_share(&mut self) -> Option<discord::Share> {
+      let share = crate::platform()?.last_share()?;
+      Some(discord::Share {
+         source: share.source,
+         sound:  share.sound,
+      })
+   }
+}
+
+fn share_source(source: crate::ShareSource) -> discord::ShareSource {
+   discord::ShareSource {
+      id:   source.id,
+      name: source.name,
+   }
 }
 
 impl discord::HostInterceptor for Guest {
@@ -1465,6 +1800,41 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       .await
       .ok_or(discord::FavoritesError::Network)?
    }
+
+   async fn share_sources(accessor: &Accessor<T, Self>) -> Result<discord::GoLiveSources, String> {
+      off_thread(&owner(accessor), || {
+         let sources = crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(crate::Platform::share_sources)
+            .map_err(|err| err.to_string())?;
+         Ok(discord::GoLiveSources {
+            screens:      sources.screens.into_iter().map(share_source).collect(),
+            cameras:      sources.cameras.into_iter().map(share_source).collect(),
+            front_window: sources.front_window.map(share_source),
+         })
+      })
+      .await
+      .ok_or("no thread")?
+   }
+}
+
+async fn voice_action<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   name: &str,
+   run: impl FnOnce(&dyn crate::Platform) -> Result<(), crate::discord::DiscordError> + Send + 'static,
+) -> Result<(), String> {
+   // A blocking hook holds up the UI thread the action runs on.
+   if accessor.with(|mut access| access.get().blocking) {
+      return Err(format!("{name} can't run from a blocking hook"));
+   }
+   off_thread(&owner(accessor), move || {
+      crate::platform()
+         .ok_or(crate::discord::DiscordError::NotStarted)
+         .and_then(run)
+         .map_err(|err| err.to_string())
+   })
+   .await
+   .ok_or("no thread")?
 }
 
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
@@ -1539,18 +1909,22 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          discord_write::VoiceAction::ToggleDeafen => crate::VoiceAction::ToggleDeafen,
          discord_write::VoiceAction::Leave => crate::VoiceAction::Leave,
       };
-      // A blocking hook holds up the UI thread the action runs on.
-      if accessor.with(|mut access| access.get().blocking) {
-         return Err("voice can't run from a blocking hook".to_owned());
-      }
-      off_thread(&owner(accessor), move || {
-         crate::platform()
-            .ok_or(crate::discord::DiscordError::NotStarted)
-            .and_then(|platform| platform.voice(asked))
-            .map_err(|err| err.to_string())
+      voice_action(accessor, "voice", move |p| p.voice(asked)).await
+   }
+
+   async fn share_screen(
+      accessor: &Accessor<T, Self>,
+      source: String,
+      sound: Option<bool>,
+   ) -> Result<(), String> {
+      voice_action(accessor, "share-screen", move |p| {
+         p.share_screen(&source, sound)
       })
       .await
-      .ok_or("no thread")?
+   }
+
+   async fn stop_stream(accessor: &Accessor<T, Self>, key: String) -> Result<(), String> {
+      voice_action(accessor, "stop-stream", move |p| p.stop_stream(&key)).await
    }
 
    async fn authorize(
@@ -1849,7 +2223,16 @@ impl From<crate::store::Cell> for stores::Cell {
    }
 }
 
-impl stores::Host for Guest {}
+impl stores::Host for Guest {
+   fn drawn_message(&mut self, id: u64) -> Option<Resource<Entity>> {
+      let drawn = crate::platform()?.drawn_message(id)?;
+      let message = serde_json::from_str::<Json>(&drawn).ok()?;
+      self
+         .table
+         .push(Lease::new(&Doc::shared(message), false).root())
+         .ok()
+   }
+}
 
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
@@ -1876,19 +2259,67 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    }
 
    async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
-      let drawn = crate::platform()
-         .and_then(|platform| platform.drawn_message(id))
-         .and_then(|json| serde_json::from_str::<Json>(&json).ok());
-      let message = if let Some(message) = drawn {
-         message
-      } else {
-         let files = crate::state()?.files_dir();
-         off_thread(&owner(accessor), move || crate::store::message(&files, id))
-            .await
-            .flatten()?
-      };
+      if let Some(drawn) = accessor.with(|mut access| stores::Host::drawn_message(access.get(), id))
+      {
+         return Some(drawn);
+      }
+      let files = crate::state()?.files_dir();
+      let message = off_thread(&owner(accessor), move || crate::store::message(&files, id))
+         .await
+         .flatten()?;
       let root = Lease::new(&Doc::shared(message), false).root();
       accessor.with(|mut access| access.get().table.push(root).ok())
+   }
+
+   async fn held(accessor: &Accessor<T, Self>, ids: Vec<u64>) -> Result<Vec<u64>, String> {
+      const HELD_BATCH: usize = 1000;
+      if ids.is_empty() {
+         return Ok(Vec::new());
+      }
+      let files = crate::state()
+         .ok_or("the runtime has not started")?
+         .files_dir();
+      let mut ids = ids;
+      ids.sort_unstable();
+      ids.dedup();
+      // Each query names at most this many distinct ids and answers each at
+      // most once, so it stays under the backend's row cap.
+      let batches = ids
+         .chunks(HELD_BATCH)
+         .map(|batch| {
+            let keys = batch
+               .iter()
+               .map(|id| format!("{id:020}"))
+               .collect::<Vec<_>>();
+            serde_json::to_string(&keys)
+         })
+         .collect::<Result<Vec<_>, _>>()
+         .map_err(|err| err.to_string())?;
+      off_thread(&owner(accessor), move || {
+         let mut held = Vec::new();
+         for cache in crate::store::caches(&files).map_err(|err| err.to_string())? {
+            for keys in &batches {
+               let found = crate::store::query(
+                  &cache,
+                  "SELECT DISTINCT substr(k, 22) FROM messages WHERE substr(k, 22) IN (SELECT \
+                   value FROM json_each(?1))",
+                  std::slice::from_ref(keys),
+               )
+               .map_err(|err| err.to_string())?;
+               held.extend(found.rows.into_iter().filter_map(|row| {
+                  match row.into_iter().next() {
+                     Some(crate::store::Cell::Text(text)) => text.parse::<u64>().ok(),
+                     _ => None,
+                  }
+               }));
+            }
+         }
+         held.sort_unstable();
+         held.dedup();
+         Ok(held)
+      })
+      .await
+      .ok_or("no thread")?
    }
 }
 
@@ -2034,8 +2465,12 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
+   GlobalShortcut(u64),
    DoubleTap(u64),
    VoiceJoin(u64),
+   Click(u64),
+   Lens(u64),
+   Edited(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -2061,8 +2496,17 @@ impl Drop for Mounted {
                platform.remove_shortcut(id);
             }
          },
+         Self::GlobalShortcut(id) => {
+            lock(&MOUNTS).remove(&id);
+            if let Some(platform) = crate::platform() {
+               platform.remove_global_shortcut(id);
+            }
+         },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::VoiceJoin(id) => actions::remove_voice_join(id),
+         Self::Click(id) => actions::remove_click(id),
+         Self::Lens(id) => actions::remove_lens(id),
+         Self::Edited(id) => actions::remove_edited(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2096,6 +2540,34 @@ impl tweaks::Host for Guest {
    }
 }
 
+impl sounds::Host for Guest {
+   fn names(&mut self) -> Result<Vec<String>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      platform.sounds().map_err(refusal)
+   }
+
+   fn silence(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
+      self.replace_sound(&name, SoundSource::Silence)
+   }
+
+   fn use_imported(&mut self, name: String) -> Result<Resource<Held>, ui::UiError> {
+      self.replace_sound(&name, SoundSource::Imported)
+   }
+}
+
+impl<T: Send> sounds::HostWithStore<T> for HasSelf<Guest> {
+   async fn import_file(accessor: &Accessor<T, Self>, name: String) -> Result<bool, ui::UiError> {
+      let plugin = owner(accessor);
+      let owner = plugin.name.clone();
+      off_thread(&plugin, move || {
+         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+         platform.import_sound(&owner, &name).map_err(refusal)
+      })
+      .await
+      .unwrap_or(Err(ui::UiError::Failed))
+   }
+}
+
 impl tweaks::HostHeld for Guest {
    fn drop(&mut self, held: Resource<Held>) -> wasmtime::Result<()> {
       self.table.delete(held)?;
@@ -2109,6 +2581,11 @@ impl Guest {
       match hold {
          settings::Hold::Tweak(name) => {
             let tweak = name.parse::<Tweak>().map_err(|()| ui::UiError::NotFoundInThisBuild)?;
+            if tweak == Tweak::NoDeleteConfirm
+               && !self.plugin.permissions.allows(Permission::DiscordWrite)
+            {
+               return Err(ui::UiError::Refused);
+            }
             platform.take(&self.plugin.name, tweak)
          },
          settings::Hold::Hide(id) => platform.hide(&self.plugin.name, id),
@@ -2123,15 +2600,9 @@ impl Guest {
          lock(&self.plugin.specs)
             .iter()
             .filter_map(|spec| {
-               let settings::Kind::Switch(switch) = &spec.kind else {
-                  return None;
-               };
-               let hold = switch.holds.clone()?;
-               let on = matches!(
-                  setting_of(spec, chosen.get(&spec.key)).control,
-                  Control::Switch(true)
-               );
-               on.then(|| (spec.key.clone(), hold))
+               let hold = spec.hold.clone()?;
+               let on = matches!(spec.current(&chosen), Control::Switch(true));
+               on.then(|| (spec.setting.key.clone(), hold))
             })
             .collect::<BTreeMap<_, _>>()
       };
@@ -2189,6 +2660,18 @@ impl Guest {
             Err(err) => log::warn!("[{}] shortcut {key}: {err:?}", self.plugin.name),
          }
       }
+   }
+
+   fn replace_sound(
+      &mut self,
+      name: &str,
+      source: SoundSource,
+   ) -> Result<Resource<Held>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let holding = platform
+         .replace_sound(&self.plugin.name, name, source)
+         .map_err(refusal)?;
+      self.held(holding)
    }
 
    fn held(&mut self, holding: Holding) -> Result<Resource<Held>, ui::UiError> {
@@ -2270,6 +2753,17 @@ impl Drop for UserPanel {
       if let Some(platform) = crate::platform() {
          platform.remove_user_panel(self.id);
       }
+   }
+}
+
+/// Host handle for the custom Home DM list layout registration.
+pub struct DmList {
+   pub(crate) id: u64,
+}
+
+impl Drop for DmList {
+   fn drop(&mut self) {
+      actions::remove_dm_list(self.id);
    }
 }
 
@@ -2383,6 +2877,20 @@ impl ui::HostUserPanel for Guest {
    }
 }
 
+impl ui::HostDmList for Guest {
+   fn update(&mut self, held: Resource<DmList>, layout: ui::DmListLayout) {
+      let Ok(dm_list) = self.table.get(&held) else {
+         return;
+      };
+      actions::update_dm_list(dm_list.id, layout);
+   }
+
+   fn drop(&mut self, held: Resource<DmList>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
 impl Guest {
    /// A node drawing `made`, a control only the platform's own component
    /// draws, where the platform has it.
@@ -2416,6 +2924,19 @@ impl Guest {
       pages::redraw(&tree);
       Ok(())
    }
+}
+
+// Discord copies every preset into native storage on each draw.
+fn color_swatches(mut swatches: ui::ColorSwatches) -> Result<Made, ui::UiError> {
+   if swatches.presets.len() > 256 {
+      return Err(ui::UiError::Invalid);
+   }
+   swatches.color &= 0xFF_FFFF;
+   swatches.default &= 0xFF_FFFF;
+   for color in &mut swatches.presets {
+      *color &= 0xFF_FFFF;
+   }
+   Ok(Made::ColorSwatches(swatches, next_id()))
 }
 
 /// Refuses a slider Discord's `SliderState::new` would panic on (a range
@@ -2490,10 +3011,11 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
       })
       .collect();
    Some(ButtonSpec {
-      label:    button.label.clone(),
-      icon:     button.icon.clone().map(IconSpec::from),
-      style:    button.style.into(),
-      active:   button.active,
+      label: button.label.clone(),
+      icon: button.icon.clone().map(IconSpec::from),
+      style: button.style.into(),
+      active: button.active,
+      color: node.color,
       disabled: button.disabled,
       menu,
    })
@@ -2647,6 +3169,14 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Segmented(select))
    }
 
+   fn create_tabs(&mut self, tag: u32, select: ui::Select) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Tabs, Made::Tabs(select))
+   }
+
+   fn update_tabs(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Tabs(select))
+   }
+
    fn create_radio(
       &mut self,
       tag: u32,
@@ -2675,12 +3205,70 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Checkbox(checkbox))
    }
 
+   fn create_color_picker(&mut self, tag: u32, color: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(
+         tag,
+         PageControl::ColorPicker,
+         Made::ColorPicker(color & 0xFF_FFFF, next_id()),
+      )
+   }
+
+   fn update_color_picker(&mut self, node: Resource<Node>, color: u32) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::ColorPicker(color & 0xFF_FFFF, next_id()))
+   }
+
+   fn create_color_swatches(
+      &mut self,
+      tag: u32,
+      swatches: ui::ColorSwatches,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ColorSwatches, color_swatches(swatches)?)
+   }
+
+   fn update_color_swatches(
+      &mut self,
+      node: Resource<Node>,
+      swatches: ui::ColorSwatches,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, color_swatches(swatches)?)
+   }
+
    fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
       self.create_control(tag, PageControl::Badge, Made::Badge(badge))
    }
 
    fn update_badge(&mut self, node: Resource<Node>, badge: ui::Badge) -> Result<(), ui::UiError> {
       self.update_made(&node, Made::Badge(badge))
+   }
+
+   fn create_markup(&mut self, tag: u32, text: String) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Markup, Made::Markup(text))
+   }
+
+   fn create_hover_row(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::HoverRow, Made::HoverRow)
+   }
+
+   fn create_panes(
+      &mut self,
+      tag: u32,
+      width: u32,
+      height: u32,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Panes, Made::Panes { width, height })
+   }
+
+   fn create_context_menu(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ContextMenu, Made::ContextMenu)
+   }
+
+   fn create_server_icon(
+      &mut self,
+      tag: u32,
+      server: u64,
+      size: u32,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ServerIcon, Made::ServerIcon(server, size))
    }
 
    fn create_progress(
@@ -2727,6 +3315,22 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Range(range))
    }
 
+   fn set_active_color(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<u32>,
+   ) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(data.component(), Some(ui::Component::Button(_))) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.color = color.map(|rgb| 0xFF00_0000 | rgb);
+      drop(data);
+      update_mounted(&tree);
+      Ok(())
+   }
+
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
@@ -2762,6 +3366,58 @@ impl ui::HostMounted for Guest {
    fn drop(&mut self, mounted: Resource<Mounted>) -> wasmtime::Result<()> {
       self.table.delete(mounted)?;
       Ok(())
+   }
+}
+
+impl Guest {
+   fn mount_shortcut(
+      &mut self,
+      tag: u32,
+      shortcut: ui::Shortcut,
+      global: bool,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if shortcut.key.is_empty()
+         || (global && shortcut.key.len() > 32)
+         || (!global && !shortcut.ctrl && !shortcut.alt)
+      {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      let spec = ShortcutSpec {
+         key:   if global {
+            shortcut.key.to_lowercase()
+         } else {
+            shortcut.key
+         }
+         .into(),
+         ctrl:  shortcut.ctrl,
+         shift: shortcut.shift,
+         alt:   shortcut.alt,
+      };
+      let mounted = if global {
+         platform.add_global_shortcut(id, spec).map_err(refusal)?;
+         Mounted::GlobalShortcut(id)
+      } else {
+         platform.add_shortcut(id, spec).map_err(refusal)?;
+         Mounted::Shortcut(id)
+      };
+      lock(&MOUNTS).insert(id, Mount {
+         session: self.session.clone(),
+         tag,
+         placed: None,
+      });
+      self.table.push(mounted).map_err(|_| ui::UiError::Failed)
+   }
+}
+
+impl global_shortcuts::Host for Guest {
+   fn add_shortcut(
+      &mut self,
+      tag: u32,
+      shortcut: ui::Shortcut,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.mount_shortcut(tag, shortcut, true)
    }
 }
 
@@ -2825,28 +3481,7 @@ impl ui::Host for Guest {
       tag: u32,
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      if shortcut.key.is_empty() || (!shortcut.ctrl && !shortcut.alt) {
-         return Err(ui::UiError::Invalid);
-      }
-      let id = next_id();
-      platform
-         .add_shortcut(id, ShortcutSpec {
-            key: shortcut.key.into(),
-            ctrl: shortcut.ctrl,
-            shift: shortcut.shift,
-            alt: shortcut.alt,
-         })
-         .map_err(refusal)?;
-      lock(&MOUNTS).insert(id, Mount {
-         session: self.session.clone(),
-         tag,
-         placed: None,
-      });
-      self
-         .table
-         .push(Mounted::Shortcut(id))
-         .map_err(|_| ui::UiError::Failed)
+      self.mount_shortcut(tag, shortcut, false)
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -2898,6 +3533,71 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_dm_list(&mut self, layout: ui::DmListLayout) -> Result<Resource<DmList>, ui::UiError> {
+      let id = next_id();
+      actions::set_dm_list(id, self.session.clone(), layout)?;
+      let Ok(held) = self.table.push(DmList { id }) else {
+         actions::remove_dm_list(id);
+         return Err(ui::UiError::Failed);
+      };
+      Ok(held)
+   }
+
+   fn add_message_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_click(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::Click(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_image_lens(
+      &mut self,
+      tag: u32,
+      lens: ui::ImageLens,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      if !(1.0..=50.0).contains(&lens.zoom)
+         || !(50.0..=1000.0).contains(&lens.size)
+         || !(0.1..=5.0).contains(&lens.speed)
+      {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      let lens = crate::ImageLens {
+         zoom:     lens.zoom,
+         size:     lens.size,
+         speed:    lens.speed,
+         inverted: lens.inverted,
+         square:   lens.square,
+         nearest:  lens.nearest,
+      };
+      actions::add_lens(id, self.session.clone(), tag, lens)?;
+      self
+         .table
+         .push(Mounted::Lens(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_edited_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_edited(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::Edited(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn keys_held(&mut self) -> Option<ui::HeldKeys> {
+      let held = crate::platform()?.keys_held()?;
+      Some(ui::HeldKeys {
+         backspace: held.backspace,
+         shift:     held.shift,
+         ctrl:      held.ctrl,
+         alt:       held.alt,
+      })
    }
 
    fn open_page(
@@ -2989,6 +3689,14 @@ impl ui::Host for Guest {
       self.add_action(tag, action)
    }
 
+   fn add_message_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_message_button(tag, action)
+   }
+
    fn add_menu_action(
       &mut self,
       tag: u32,
@@ -3011,6 +3719,14 @@ impl ui::Host for Guest {
       rows: Vec<ui::Completion>,
    ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
       self.add_completions(rows)
+   }
+
+   fn add_message_fold(
+      &mut self,
+      one: String,
+      other: String,
+   ) -> Result<Resource<crate::wasm::folds::Fold>, ui::UiError> {
+      self.add_message_fold(one, other)
    }
 
    fn current_place(&mut self) -> Place {
@@ -3076,6 +3792,24 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .open_url(&url)
          .map_err(refusal)
+   }
+
+   fn open_image(&mut self, url: String) -> Result<(), ui::UiError> {
+      // `image` also lets through what is not on the web.
+      if !url.starts_with("https://") || !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_image(&url)
+         .map_err(refusal)
+   }
+
+   fn discord_texts(&mut self, asked: Vec<(String, String)>) -> Vec<String> {
+      match crate::platform() {
+         Some(platform) => platform.discord_texts(&asked),
+         None => asked.into_iter().map(|(_, english)| english).collect(),
+      }
    }
 }
 

@@ -28,5 +28,14 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = ["Win32_Graphics_DirectWrite"] }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Properties",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_KernelStreaming",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
 [lints]
 workspace = true

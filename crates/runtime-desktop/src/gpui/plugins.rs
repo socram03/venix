@@ -260,14 +260,20 @@ fn plugin_row(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    };
    let body = page::row_text(b, &plugin.name, meta.as_deref(), &desc, badge);
 
-   let mut controls = b.h_row(chrome::SPACE_SM, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
-      (INFO_SVG, "i")
+   let mut controls = b.h_row(8.0, false);
+   let (svg, fallback, label) = if plugin.settings.is_empty() {
+      (INFO_SVG, "i", "Info")
    } else {
-      (GEAR_SVG, "\u{2699}")
+      (GEAR_SVG, "\u{2699}", "Settings")
    };
-   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
-      controls = b.push_div(controls, icon);
+   if let Some(mut icon) = b.icon_button(
+      &format!("sunbird-plugin-open-{}", plugin.name),
+      svg,
+      fallback,
+      label,
+      Action::OpenPlugin(plugin.name.clone()),
+   ) {
+      b.push_any(&mut controls, &mut icon);
    }
    if plugin.state.supported() {
       controls = b.push_div(

@@ -2,7 +2,10 @@
 //! button and the channel list's rows, which `phoenix.ui.collapseChannels`,
 //! `addHeaderButton` and `addChannelDecoration` patch.
 
+use std::collections::HashMap;
+
 use iced_x86::Mnemonic;
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
@@ -69,6 +72,9 @@ pub struct ChannelSidebar {
    pub publish_site: Option<usize>,
    /// `f32 rail()`, the server rail's width.
    pub rail:         usize,
+   /// `f32 left(f32 width)`, where the render puts the resize handle:
+   /// `width - rail() - 4`. `None` on builds that inline it.
+   pub handle:       Option<usize>,
    pub gate:         HandleGate,
 }
 
@@ -154,6 +160,7 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
    let (gate, publish_site) = covered(ix, &publish, width.start)?;
+   let handle = handle_left(ix, rail)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
@@ -161,8 +168,43 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       publish: publish.start,
       publish_site,
       rail,
+      handle,
       gate,
    })
+}
+
+/// The small function calling only `rail` that nothing but the function
+/// loading the resize handle's id calls.
+fn handle_left(ix: &Index<'_>, rail: usize) -> Found<Option<usize>> {
+   let (load, _) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let render = ix
+      .function(load)
+      .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+   let mut found = ix
+      .func(rail)?
+      .flat_callers()
+      .filter(|func| func.size() <= SMALL)
+      .into_iter()
+      .filter(|func| {
+         let callers = func.callers();
+         matches!(flat_calls(func)[..], [(_, callee)] if callee == rail)
+            && !callers.is_empty()
+            && callers.iter().all(|caller| caller.start == render.start)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [] => Ok(None),
+      [handle] => Ok(Some(handle)),
+      _ => {
+         Err(format!(
+            "{} functions place the sidebar handle in {render:?}",
+            found.len()
+         ))
+      },
+   }
 }
 
 /// Whether `func` runs to its one `ret` without branching, as the width
@@ -195,6 +237,150 @@ fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, args: [Option<Reg
       }
    });
    passes
+}
+
+/// The calls in `Workspace::render` boxing the server rail's view and the
+/// user panel's, the two views it sizes from the rail's width.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RailBoxes {
+   /// `fn(out: &mut AnyElement, view: &AnyView, style: &mut StyleRefinement,
+   /// cached: bool) -> out`, which boxes a view in `style`.
+   pub boxed: usize,
+   /// The call boxing the rail, `rail() * scale` wide.
+   pub rail:  usize,
+   /// The call boxing the user panel, as wide as the whole sidebar.
+   pub panel: usize,
+}
+
+/// [`RailBoxes`], the two calls to the box helper that each follow a call to
+/// `rail()`.
+///
+/// The render calls `rail()` again before none of its other calls to the
+/// helper, which opens by testing its `cached` flag. A setter called once
+/// after each `rail()` matches every one of them instead.
+pub fn rail_boxes(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<RailBoxes> {
+   let site = match sidebar.gate {
+      HandleGate::Call { site, .. } => site,
+      HandleGate::Field(patch) => patch.site,
+   };
+   let render = ix.function(site).ok_or("sidebar gate outside workspace render")?;
+   let mut rails = 0_usize;
+   let mut seen = HashMap::<usize, (usize, usize)>::new();
+   let mut after = HashMap::<usize, Vec<usize>>::new();
+   for (site, callee) in render.calls_at() {
+      if callee == sidebar.rail {
+         rails += 1;
+         continue;
+      }
+      let (calls, last) = seen.entry(callee).or_default();
+      *calls += 1;
+      if rails > *last {
+         after.entry(callee).or_default().push(site);
+      }
+      *last = rails;
+   }
+   let found = after
+      .into_iter()
+      .filter(|(callee, sites)| sites.len() == 2 && seen[callee].0 > 2 && tests_flag(ix, *callee))
+      .collect::<Vec<_>>();
+   let [(boxed, ref sites)] = found[..] else {
+      return Err(format!(
+         "{} functions are called after each of the rail's widths in {render:?}",
+         found.len()
+      ));
+   };
+   Ok(RailBoxes {
+      boxed,
+      rail: sites[0],
+      panel: sites[1],
+   })
+}
+
+/// The channel column's width as the views around the sidebar read it, from
+/// the width `publish` hands out.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PublishedColumn {
+   /// `f32 column(&RootModel, &App)`, the published width less `rail()` and
+   /// the rail's border. The channel list's rows size themselves from it.
+   pub func:  usize,
+   /// The calls to `func` that add `rail()` back for the sidebar's right edge,
+   /// each right after its own call to `rail()`: the user panel's width and
+   /// the workspace's sums of the views beside each other.
+   pub edges: Vec<usize>,
+}
+
+/// Finds the published column by its use in computing the sidebar's right edge.
+///
+/// Both the column and a padded variant subtract the rail from a width read.
+/// Only the column itself has callers adding the rail back. The reader may
+/// inline a state copy on Intel Macs.
+pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
+   let mut found = None;
+   for func in ix.func(sidebar.rail)?.flat_callers() {
+      if func.size() > SMALL || func.start == sidebar.column {
+         continue;
+      }
+      let [(_, read), (_, rail)] = flat_calls(&func)[..] else { continue };
+      if rail != sidebar.rail || [sidebar.width, rail].contains(&read) || ix.func(read).is_err() {
+         continue;
+      }
+      let mut edges = Vec::new();
+      for caller in func.flat_callers() {
+         let mut previous = None;
+         for step in caller.steps() {
+            if let Some(target) = caller.callee(&step) {
+               if target == func.start && previous == Some(rail) && matches!(step.op, Op::Call(_)) {
+                  edges.push(step.at);
+               }
+               previous = Some(target);
+            }
+         }
+      }
+      if !edges.is_empty() {
+         if found.is_some() {
+            return Err("ambiguous published channel width".to_owned());
+         }
+         found = Some(PublishedColumn { func: func.start, edges });
+      }
+   }
+   found.ok_or_else(|| "no published column adds the rail back".to_owned())
+}
+
+/// Whether `func` branches on its third argument past the return slot before
+/// calling anything.
+fn tests_flag(ix: &Index<'_>, func: usize) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+   };
+   let (Ok(func), Some(flag)) = (ix.func(func), ix.isa.slot_arg(2)) else {
+      return false;
+   };
+   let head = func.head(16);
+   let Some(branch) = head
+      .iter()
+      .position(|step| matches!(step.op, Op::Branch(_)))
+   else {
+      return false;
+   };
+   if head[..branch].iter().any(flow::calls) {
+      return false;
+   }
+   if let Native::Arm64(Insn::Tbz { rt, .. } | Insn::Cbz { rt, .. }) = head[branch].native {
+      return rt == flag;
+   }
+   let Some(test) = branch.checked_sub(1).map(|at| &head[at]) else {
+      return false;
+   };
+   if !matches!(test.native, Native::X86(Mnemonic::Test | Mnemonic::Cmp)) {
+      return false;
+   }
+   let Some(code) = ix.image.read(test.at, usize::from(test.len)) else {
+      return false;
+   };
+   let insn = Decoder::with_ip(64, code, test.at as u64, DecoderOptions::NONE).decode();
+   let full = insn.op0_register().full_register();
+   full.is_gpr64() && Reg::try_from(full.number()).ok() == Some(flag)
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the
@@ -1384,4 +1570,44 @@ fn item_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    fields.sort_unstable();
    fields.dedup();
    one("list item label field", &fields).ok()
+}
+
+#[test]
+fn only_the_published_column_has_a_caller_adding_the_rail_back() {
+   use crate::index::test_image::{BASE, macho};
+
+   let find = |second_edge: u32| {
+      // Two column functions make identical calls. Only one is used to
+      // compute the right edge unless the second caller also reads the rail.
+      const RET: u32 = 0xD65F_03C0;
+      let code = [
+         0x9100_03FD, RET, // rail
+         0x9100_03FD, RET, // reader
+         0x97FF_FFFE, 0x97FF_FFFB, RET, // reader, rail
+         0x97FF_FFFB, 0x97FF_FFF8, RET, // reader, rail
+         0x97FF_FFF6, 0x97FF_FFF9, RET, // rail, column
+         second_edge, 0x97FF_FFF9, RET, // optional rail, padded column
+      ];
+      let bytes = code.into_iter().flat_map(u32::to_le_bytes).collect();
+      let image = macho(bytes, &[1, 8, 8, 12, 12, 12]);
+      let ix = Index::new(&image, Isa::Aarch64);
+      let sidebar = ChannelSidebar {
+         rail:         BASE,
+         width:        0,
+         column:       0,
+         column_site:  0,
+         publish:      0,
+         publish_site: None,
+         handle:       None,
+         gate:         HandleGate::Call {
+            covered: 0,
+            site:    0,
+         },
+      };
+      published_column(&ix, &sidebar)
+   };
+   let column = find(0xD503_201F).unwrap(); // nop
+   assert_eq!(column.func, BASE + 16);
+   assert_eq!(column.edges, [BASE + 44]);
+   assert!(find(0x97FF_FFF3).is_err()); // bl rail
 }

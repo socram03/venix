@@ -113,6 +113,84 @@ fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
          .any(|step| step.op == Op::Move { dst: ret, src: slot })
 }
 
+/// arm64 also inlines the final copy, keeping the return slot in a saved
+/// register. Every adjacent load/store must copy the same bytes from one
+/// stack object into the return slot, though the pairs can come out of order.
+fn inline_return(steps: &[Step], regs: &[flow::Regs]) -> Option<(usize, isize)> {
+   let mut parts = Vec::new();
+   for (i, pair) in steps.windows(2).enumerate() {
+      let (base, offset, size) = match pair[1].op {
+         Op::VecStorePair {
+            base, offset, size, ..
+         } => (base, offset, 2 * isize::from(size)),
+         Op::VecStore {
+            base, offset, size, ..
+         }
+         | Op::Store {
+            base, offset, size, ..
+         } => (base, offset, isize::from(size)),
+         _ => continue,
+      };
+      if arg_offset(regs[i + 1][usize::from(base)]) != Some(0) {
+         continue;
+      }
+      let (from, at) = match (pair[0].op, pair[1].op) {
+         (
+            Op::VecLoadPair {
+               regs,
+               base,
+               offset,
+               size: a,
+            },
+            Op::VecStorePair {
+               values, size: b, ..
+            },
+         ) if regs == values && a == b => (base, offset),
+         (
+            Op::VecLoad {
+               reg,
+               base,
+               offset,
+               size: a,
+            },
+            Op::VecStore { value, size: b, .. },
+         )
+         | (
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: a,
+            },
+            Op::Store {
+               value: Value::Reg(value),
+               size: b,
+               ..
+            },
+         ) if reg == value && a == b => (base, offset),
+         _ => return None,
+      };
+      let Val::Stack(stack) = regs[i][usize::from(from)] else {
+         return None;
+      };
+      parts.push((offset, stack.checked_add(at)?, size));
+   }
+   contiguous_return(&mut parts)
+}
+
+fn contiguous_return(parts: &mut [(isize, isize, isize)]) -> Option<(usize, isize)> {
+   parts.sort_unstable();
+   let &(_, start, _) = parts.first()?;
+   let mut len = 0;
+   for &(dest, src, size) in parts.iter() {
+      if dest != len || src != start.checked_add(len)? || size <= 0 {
+         return None;
+      }
+      len = len.checked_add(size)?;
+   }
+   (start.checked_add(len)? <= 0).then_some((usize::try_from(len).ok()?, start))
+}
+
 /// Locates the composer's autocomplete builder and item layout.
 ///
 /// The x64 builders take twelve integer-class words including the return slot;
@@ -154,22 +232,23 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
          (arg_offset(regs[usize::from(src)]) == Some(0)).then_some(base + offset)
       })
       .collect::<BTreeSet<_>>();
-   let (state_size, src) = only(
-      copies(ix, &steps, &regs)
-         .into_iter()
-         .filter_map(|copy| {
-            let into_out = match copy.dest {
-               Val::Spilled { slot, bias: 0 } => saved_out.contains(&slot),
-               _ => copies_returned(ix, &steps, copy.step),
-            };
-            let Val::Stack(src) = copy.src else {
-               return None;
-            };
-            into_out.then_some((copy.len, src))
-         })
-         .collect(),
-      "autocomplete return copy",
-   )?;
+   let mut returns = copies(ix, &steps, &regs)
+      .into_iter()
+      .filter_map(|copy| {
+         let into_out = match copy.dest {
+            Val::Spilled { slot, bias: 0 } => saved_out.contains(&slot),
+            _ => copies_returned(ix, &steps, copy.step),
+         };
+         let Val::Stack(src) = copy.src else {
+            return None;
+         };
+         into_out.then_some((copy.len, src))
+      })
+      .collect::<Vec<_>>();
+   if returns.is_empty() && ix.isa == Isa::Aarch64 {
+      returns.extend(inline_return(&steps, &regs));
+   }
+   let (state_size, src) = only(returns, "autocomplete return copy")?;
    let none = empty_discriminant(ix, &steps, &regs, src)?;
    let callees = func.calls().into_iter().collect::<BTreeSet<_>>();
    let (trigger, query, items, item_size) = only(
@@ -369,6 +448,16 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    None
 }
 
+fn compared_field(loaded: &[Option<usize>; 32], rn: Reg, rm: Reg, arg: Reg) -> Option<usize> {
+   if rn == arg {
+      loaded[usize::from(rm)]
+   } else if rm == arg {
+      loaded[usize::from(rn)]
+   } else {
+      None
+   }
+}
+
 fn selection_arm64(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, usize)> {
    let (prev, trigger) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
    let steps = seeded_steps(ix, func.flat_steps(), &[(prev, 0)]);
@@ -380,6 +469,7 @@ fn selection_arm64(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usi
    };
    let mut trigger_field = None;
    let mut query = None;
+   let mut compared_len = None;
    let mut loaded_from: [Option<usize>; 32] = [None; 32];
    for (i, step) in steps.iter().enumerate().skip(1) {
       match step.op {
@@ -416,18 +506,19 @@ fn selection_arm64(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usi
             wide: false,
          }) = step.native
       {
-         if rm == trigger {
-            trigger_field = loaded_from[usize::from(rn)];
-         } else if rn == trigger {
-            trigger_field = loaded_from[usize::from(rm)];
+         trigger_field = compared_field(&loaded_from, rn, rm, trigger);
+      } else if trigger_field.is_some() && query.is_none() {
+         // 101652 inlines String equality: compare the length with the
+         // incoming query length, then pass the adjacent pointer to memcmp.
+         if let Native::Arm64(Insn::CmpReg { rn, rm, wide: true }) = step.native {
+            compared_len = compared_field(&loaded_from, rn, rm, ix.isa.arg(3)?);
+         } else if flow::calls(step) {
+            query = field(i, prev, 0).filter(|&at| at != 0).or_else(|| {
+               let ptr = loaded_from[usize::from(prev)]?;
+               (ptr.checked_add(8)? == compared_len?).then(|| ptr.checked_sub(8))?
+            });
+            compared_len = None;
          }
-      } else if trigger_field.is_some()
-         && query.is_none()
-         && flow::calls(step)
-         && let Some(at) = field(i, prev, 0)
-         && at != 0
-      {
-         query = Some(at);
       } else if query.is_some()
          && let Native::Arm64(Insn::Other(word)) = step.native
          && (word & 0x7FE0_FC00) == 0x1B00_7C00
@@ -541,6 +632,25 @@ fn item_drops(ix: &Index<'_>, build: usize, size: usize) -> Vec<ItemDrop> {
    found
 }
 
+/// An inlined Option drop on arm64 skips the call (or tail jump) when
+/// the field's first word is the absent niche. Match the exact skip target.
+fn arm_drop_guard(steps: &[Step], regs: &[flow::Regs], call: usize) -> Option<usize> {
+   let after = steps.get(call + 1)?.at;
+   let start = call.saturating_sub(6);
+   steps[start..call].windows(3).enumerate().find_map(|(i, group)| {
+      let Op::Load { reg, base, offset, size: 8 } = group[0].op else {
+         return None;
+      };
+      if group[1].op != (Op::Cmp { reg, value: u64::MAX })
+         || !matches!(group[2].native, Native::Arm64(Insn::BCond { cond: 0, target }) if target == after)
+      {
+         return None;
+      }
+      let base = arg_offset(regs[start + i][usize::from(base)])?;
+      usize::try_from(base.checked_add(offset)?).ok()
+   })
+}
+
 /// `func` as an item drop, when every call it makes drops one field.
 fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
    let func = ix.func(func).ok()?;
@@ -551,7 +661,7 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
    let mut spills = HashMap::new();
    let mut fields = Vec::new();
    let mut guard = None;
-   for (step, regs) in steps.iter().zip(&regs) {
+   for (i, (step, state)) in steps.iter().zip(&regs).enumerate() {
       let field = |value: Val| {
          match value {
             Val::Spilled { slot, bias } => spills.get(&slot).map(|&at: &isize| at + bias),
@@ -564,9 +674,9 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
          offset,
          size: 8,
       } = step.op
-         && let Val::Stack(frame) = regs[usize::from(base)]
-         && arg_offset(regs[usize::from(base)]).is_none()
-         && let Some(at) = arg_offset(regs[usize::from(src)])
+         && let Val::Stack(frame) = state[usize::from(base)]
+         && arg_offset(state[usize::from(base)]).is_none()
+         && let Some(at) = arg_offset(state[usize::from(src)])
       {
          spills.insert(frame + offset, at);
          continue;
@@ -580,14 +690,18 @@ fn drop_glue(ix: &Index<'_>, func: usize, size: usize) -> Option<ItemDrop> {
             size: 8,
             value: u64::MAX,
          } => {
-            guard = field(regs[usize::from(base)]).and_then(|at| at.checked_add(offset));
+            guard = field(state[usize::from(base)]).and_then(|at| at.checked_add(offset));
             continue;
          },
          Op::Ret => break,
          _ => continue,
       };
-      let field = usize::try_from(field(regs[usize::from(item)])?).ok()?;
-      let guard = guard.take().and_then(|at| usize::try_from(at).ok());
+      let field = usize::try_from(field(state[usize::from(item)])?).ok()?;
+      let guard = if ix.isa == Isa::Aarch64 {
+         arm_drop_guard(&steps, &regs, i)
+      } else {
+         guard.take().and_then(|at| usize::try_from(at).ok())
+      };
       fields.push((field, func.through_outlined(callee)?, guard));
       if tail {
          break;
@@ -959,7 +1073,21 @@ fn emoji_fields(ix: &Index<'_>, steps: &[Step], item_size: usize) -> Option<Emoj
 
 #[cfg(test)]
 mod tests {
-   use super::ranges;
+   use super::{
+      contiguous_return,
+      ranges,
+   };
+   #[test]
+   fn inline_return_needs_the_whole_stack_object_in_order_at_the_destination() {
+      assert_eq!(
+         contiguous_return(&mut [(16, -24, 8), (0, -40, 16)]),
+         Some((24, -40))
+      );
+      assert_eq!(contiguous_return(&mut [(0, -40, 16), (24, -24, 8)]), None);
+      assert_eq!(contiguous_return(&mut [(0, -40, 16), (16, -32, 8)]), None);
+      assert_eq!(contiguous_return(&mut [(0, -40, 16), (0, -40, 16)]), None);
+      assert_eq!(contiguous_return(&mut [(0, -8, 16)]), None);
+   }
 
    #[test]
    fn complete_fields_fit_without_aliasing() {

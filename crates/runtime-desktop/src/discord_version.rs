@@ -6,6 +6,7 @@
 use std::{
    cmp::Ordering,
    path::Path,
+   sync::OnceLock,
    time::Duration,
 };
 
@@ -22,6 +23,27 @@ use crate::{
 
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
+
+/// The UTC day the running Discord's source was committed, once [`read_date`]
+/// read it.
+static DATE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Reads [`date`] from Discord's image, before the plugins load.
+pub fn read_date(ix: &crate::located::LazyIndex<'_>) {
+   DATE.get_or_init(|| {
+      let date = crate::located::BUILD_DATE.get(ix);
+      match &date {
+         Ok(date) => log::info!("discord build date: {date}"),
+         Err(err) => log::info!("discord build date: {err}, every plugin's min-discord passes"),
+      }
+      date.ok()
+   });
+}
+
+/// What `min-discord` is compared to.
+pub fn date() -> Option<String> {
+   DATE.get().cloned().flatten()
+}
 
 /// Compares the running Discord with the tested builds and shows a notice
 /// when it is none of them. Blocks on the network, so it runs off Discord's
@@ -52,10 +74,11 @@ pub fn check(home: &Path) {
    if pins.is_tested(&installed) {
       return;
    }
-   let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
+   let tested = pins.tested();
+   let Some(supported) = tested.first().map(|&version| version.to_owned()) else {
       return;
    };
-   if dismissed(home, &installed, &supported) {
+   if dismissed(home, &installed, &tested) {
       return;
    }
    // Sunbird can put the tested build in place of this one, older or newer.
@@ -184,9 +207,9 @@ fn dismiss(path: &Path, installed: &str) -> std::io::Result<()> {
    phoenix_runtime::atomic_file::replace(path, format!("installed={installed}").as_bytes())
 }
 
-/// Stable used to store the pin alone. Only a matching pin tells us that
-/// the old choice still applies. Keep it across subsequent pin changes.
-pub fn dismissed(home: &Path, installed: &str, supported: &str) -> bool {
+/// Stable used to store the pin alone. An update can move that pin to
+/// `previous` before the first launch that migrates the saved choice.
+pub fn dismissed(home: &Path, installed: &str, tested: &[&str]) -> bool {
    let path = home.join(DISMISSED);
    let saved = match std::fs::read_to_string(&path) {
       Ok(text) => text,
@@ -200,7 +223,7 @@ pub fn dismissed(home: &Path, installed: &str, supported: &str) -> bool {
    if let Some(build) = saved.strip_prefix("installed=") {
       return build == installed;
    }
-   if saved != supported {
+   if !tested.contains(&saved) {
       return false;
    }
    if let Err(err) = dismiss(&path, installed) {
@@ -343,25 +366,26 @@ mod tests {
       let installed = "2.0.101989";
       let pin = "2.0.101321";
       let next_pin = "2.0.101500";
-      assert!(!dismissed(&home, installed, pin));
+      assert!(!dismissed(&home, installed, &[pin]));
       let buttons = actions(false, None, &home, installed.to_owned());
       let button = buttons
          .iter()
          .find(|b| b.label == "Don't show again")
          .unwrap();
       (button.run)();
-      assert!(dismissed(&home, installed, pin));
-      assert!(dismissed(&home, installed, next_pin));
-      assert!(!dismissed(&home, "2.0.102000", pin));
+      assert!(dismissed(&home, installed, &[pin]));
+      assert!(dismissed(&home, installed, &[next_pin]));
+      assert!(!dismissed(&home, "2.0.102000", &[pin]));
 
       std::fs::write(&path, pin).unwrap();
-      assert!(!dismissed(&home, installed, next_pin));
-      assert!(dismissed(&home, installed, pin));
-      assert!(dismissed(&home, installed, next_pin));
+      assert!(!dismissed(&home, installed, &[next_pin]));
+      assert!(dismissed(&home, installed, &[next_pin, pin]));
+      assert!(dismissed(&home, installed, &[next_pin]));
+      assert!(!dismissed(&home, "2.0.102000", &[next_pin, pin]));
 
       std::fs::remove_file(&path).unwrap();
       std::fs::create_dir(&path).unwrap();
-      assert!(dismissed(&home, installed, pin));
+      assert!(dismissed(&home, installed, &[pin]));
       std::fs::remove_dir_all(&home).unwrap();
    }
 

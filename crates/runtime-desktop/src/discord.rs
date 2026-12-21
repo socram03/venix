@@ -488,6 +488,11 @@ pub fn hooked() -> bool {
    INSTALLED.get().is_some()
 }
 
+/// Whether responses pass through Sunbird, which response rewrites need.
+pub fn rewrites_responses() -> bool {
+   INSTALLED.get().is_some_and(|installed| installed.poll.is_some())
+}
+
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {

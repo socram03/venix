@@ -6,7 +6,6 @@ use std::{
    ffi::c_void,
    ptr,
    sync::{
-      Arc,
       Mutex,
       OnceLock,
       PoisonError,
@@ -55,21 +54,26 @@ type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAn
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
 static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
-static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
-static PENDING_READ: Mutex<Vec<ReadReq>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The channel whose message box the active window drew last, 0 before one
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
-struct Edit {
+struct Request {
+   id:      u64,
    channel: u64,
-   text:    Arc<String>,
-   done:    mpsc::Sender<()>,
+   action:  Action,
 }
 
-struct ReadReq {
-   done: mpsc::Sender<Option<String>>,
+enum Action {
+   Read(mpsc::Sender<String>),
+   Insert {
+      text:  String,
+      focus: bool,
+      done:  mpsc::Sender<()>,
+   },
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -137,6 +141,57 @@ unsafe extern "C" fn field_detour(
 }
 
 pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
+   request(desktop, |done| {
+      Action::Insert {
+         text: text.to_owned(),
+         focus: false,
+         done,
+      }
+   })
+}
+
+pub fn text(desktop: &Desktop) -> Option<String> {
+   request(desktop, Action::Read).ok()
+}
+
+pub fn located() -> bool {
+   INPUT.get().is_some()
+}
+
+/// Inserts `text` into `channel`'s message box when it next draws and gives
+/// the box the focus, for GPUI's own thread, which [`insert`] refuses since it
+/// waits on that draw.
+pub fn queue(channel: u64, text: &str) {
+   enqueue(channel, Action::Insert {
+      text:  text.to_owned(),
+      focus: true,
+      done:  mpsc::channel().0,
+   });
+}
+
+/// [`DRAWN`], once a message box was drawn.
+pub fn drawn_channel() -> Option<u64> {
+   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+}
+
+fn enqueue(channel: u64, action: Action) -> u64 {
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(Request {
+         id,
+         channel,
+         action,
+      });
+   super::buttons::invalidate_composers();
+   id
+}
+
+fn request<T>(
+   desktop: &Desktop,
+   make: impl FnOnce(mpsc::Sender<T>) -> Action,
+) -> Result<T, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
    if UI_THREAD
       .get()
@@ -149,88 +204,22 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
       .channel
       .and_then(|id| id.parse().ok())
       .ok_or(UiRefusal::Failed)?;
-   request(
-      channel,
-      text,
-      Duration::from_secs(1),
-      super::buttons::invalidate_composers,
-   )
-}
-
-pub fn located() -> bool {
-   INPUT.get().is_some()
-}
-
-/// Inserts `text` into `channel`'s message box when it next draws, for
-/// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
-pub fn queue(channel: u64, text: &str) {
-   let (done, _) = mpsc::channel();
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
-         channel,
-         text: Arc::new(text.to_owned()),
-         done,
-      });
-   super::buttons::invalidate_composers();
-}
-
-/// [`DRAWN`], once a message box was drawn.
-pub fn drawn_channel() -> Option<u64> {
-   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
-}
-
-/// Reads the live text currently in the active channel's composer editor.
-pub fn read_text() -> Option<String> {
-   INPUT.get()?;
-   if UI_THREAD
-      .get()
-      .is_none_or(|id| *id == thread::current().id())
-   {
-      return None;
-   }
    let (done, reply) = mpsc::channel();
-   PENDING_READ
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(ReadReq { done });
-   super::buttons::invalidate_composers();
-   reply.recv_timeout(Duration::from_secs(1)).ok().flatten()
-}
-
-fn request(
-   channel: u64,
-   text: &str,
-   timeout: Duration,
-   redraw: impl FnOnce(),
-) -> Result<(), UiRefusal> {
-   let (done, reply) = mpsc::channel();
-   let text = Arc::new(text.to_owned());
-   PENDING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .push(Edit {
-         channel,
-         text: Arc::clone(&text),
-         done,
-      });
-   redraw();
-   if reply.recv_timeout(timeout).is_ok() {
-      return Ok(());
+   let action = make(done);
+   let inserting = matches!(action, Action::Insert { .. });
+   let id = enqueue(channel, action);
+   if let Ok(value) = reply.recv_timeout(Duration::from_secs(1)) {
+      return Ok(value);
    }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(index) = pending
-      .iter()
-      .position(|edit| Arc::ptr_eq(&edit.text, &text))
-   {
+   if let Some(index) = pending.iter().position(|request| request.id == id) {
       pending.remove(index);
-      return Err(UiRefusal::Failed);
+   } else if inserting {
+      // The render claimed this edit. A retry must never insert it twice.
+      drop(pending);
+      return reply.recv().map_err(|_| UiRefusal::Failed);
    }
-   // The render already claimed this edit. Report its actual outcome, so
-   // retrying a timeout can never insert the same text twice.
-   drop(pending);
-   reply.recv().map_err(|_| UiRefusal::Failed)
+   Err(UiRefusal::Failed)
 }
 
 /// The host borrows its String and synchronously copies the selected bytes.
@@ -341,47 +330,67 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
+   crate::double_click::pane::note_active_cx(cx);
    let cx = ptr::with_exposed_provenance::<*mut c_void>(cx);
-   crate::double_click::pane::note_active_cx(cx as usize);
    if crate::double_click::pane::has_pending() {
-      // SAFETY: the render has returned and released child leases; `window`
-      // and `app` remain live on GPUI's thread until the detour returns.
-      unsafe {
-         let app = cx.read().cast::<u8>();
-         crate::double_click::pane::drain(window.cast(), app);
-      }
+      // SAFETY: rendering released the child leases. Window and App remain
+      // live on the UI thread until the detour returns.
+      unsafe { crate::double_click::pane::drain(window.cast(), cx.read().cast()) };
    }
-   let reads = {
-      let mut pending = PENDING_READ.lock().unwrap_or_else(PoisonError::into_inner);
-      if pending.is_empty() {
-         Vec::new()
-      } else {
-         std::mem::take(&mut *pending)
-      }
-   };
-   if !reads.is_empty() {
-      // SAFETY: the render has returned and released child leases; `pane` owns
-      // its editor `Entity<RichTextState>` and `cx` holds `&mut App`.
-      let text = unsafe { crate::modal::read_rich_text(cx.read(), pane.add(input.editor)) };
-      for req in reads {
-         let _ = req.done.send(text.clone());
-      }
-   }
-   let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-   if !pending.iter().any(|edit| edit.channel == channel as u64) {
+   let requests: Vec<_> = PENDING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .extract_if(.., |request| request.channel == channel as u64)
+      .map(|request| request.action)
+      .collect();
+   if requests.is_empty() {
       return;
    }
-   let edits: Vec<_> = pending
-      .extract_if(.., |edit| edit.channel == channel as u64)
-      .collect();
-   drop(pending);
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
    let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
-   for edit in edits {
-      // SAFETY: as above, on GPUI's thread.
-      if unsafe { insert_text(input.insert, editor, app, &edit.text) } {
-         let _ = edit.done.send(());
+   // Read once before any edits scheduled for the same draw.
+   let text = requests
+      .iter()
+      .any(|op| matches!(op, Action::Read(_)))
+      .then(|| {
+         // SAFETY: the pane still owns this unleased editor on GPUI's thread.
+         unsafe { crate::modal::editor_text(app, editor) }
+      })
+      .flatten();
+   let mut focus = false;
+   for action in requests {
+      match action {
+         Action::Read(done) => {
+            if let Some(text) = &text {
+               let _ = done.send(text.clone());
+            }
+         },
+         Action::Insert {
+            text,
+            focus: take_focus,
+            done,
+         } => {
+            // SAFETY: as above, on GPUI's thread.
+            if unsafe { insert_text(input.insert, editor, app, &text) } {
+               focus |= take_focus;
+               let _ = done.send(());
+            }
+         },
       }
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if focus {
+      // SAFETY: the live Window this render draws into, on GPUI's thread, and
+      // the pane's editor `Entity`, which opens with its id.
+      unsafe {
+         crate::ctrl_enter::focus(
+            window.cast_mut().cast::<u8>(),
+            editor.cast::<u64>().read_unaligned(),
+         );
+      }
+   }
+   // Linux arm64 has no rich text focus to give.
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let _ = focus;
 }

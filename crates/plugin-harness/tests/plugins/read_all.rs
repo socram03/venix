@@ -18,6 +18,26 @@ scenario!(reads_a_server_whose_ping_is_in_a_muted_channel, |app| {
    assert_eq!(app.toasts(), ["Marked 2 servers as read"]);
 });
 
+scenario!(reads_a_server_unread_in_an_unopened_channel, |app| {
+   let fresh = app.server();
+   fresh.channel().unopened().message();
+
+   app.button(MountSlot::ServerList).press();
+
+   assert!(!fresh.unread());
+   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
+});
+
+scenario!(reads_a_server_whose_channel_row_lags, |app| {
+   let busy = app.server();
+   busy.channel().stale().message();
+
+   app.button(MountSlot::ServerList).press();
+
+   assert!(!busy.unread());
+   assert_eq!(app.toasts(), ["Marked 1 server as read"]);
+});
+
 scenario!(leaves_unread_dms_alone, |app| {
    let dm = app.dm();
    dm.ping();

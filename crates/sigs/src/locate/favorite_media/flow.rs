@@ -212,6 +212,7 @@ pub struct Store {
 
 /// A store of a named value into a frame slot.
 pub struct Fill {
+   pub index: usize,
    pub slot:  i64,
    pub value: Val,
    pub size:  usize,
@@ -570,6 +571,7 @@ impl Body {
             match value {
                Some(value) => {
                   flow.fills.push(Fill {
+                     index: n,
                      slot,
                      value,
                      size,

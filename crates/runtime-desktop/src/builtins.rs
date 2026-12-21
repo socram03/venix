@@ -330,10 +330,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       .get(ix)
       .inspect_err(|err| log::warn!("built-in commands: {err}, so they list as Built-In"))
       .ok();
-   let convert = if code.convert.slot_x8 {
-      crate::sret_wrap(code.convert.func)
+   let convert = if code.make.slot_x8 {
+      crate::sret_wrap(code.make.func)
    } else {
-      Ok(code.convert.func)
+      Ok(code.make.func)
    };
    let convert = match convert {
       Ok(convert) => convert,
@@ -807,7 +807,7 @@ const unsafe fn write_word(base: *mut u8, at: usize, value: usize) {
 }
 
 /// `text` as a `String` on Discord's heap, as `(cap, ptr, len)`.
-fn host_string(text: &str) -> Option<[usize; 3]> {
+pub fn host_string(text: &str) -> Option<[usize; 3]> {
    let (Some(alloc), _) = crate::discord::host_allocator() else {
       return None;
    };
@@ -829,7 +829,7 @@ fn host_string(text: &str) -> Option<[usize; 3]> {
 /// # Safety
 ///
 /// `at` is a live `String` of Discord's.
-unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
+pub unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
    let (_, Some(dealloc)) = crate::discord::host_allocator() else {
       return false;
    };
@@ -2539,6 +2539,7 @@ mod tests {
       let code = BuiltinCode {
          collect:      callee,
          convert:      callee,
+         make:         callee,
          matcher:      callee,
          matcher_args: 7,
          by_id:        callee,
