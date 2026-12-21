@@ -181,7 +181,12 @@ pub fn fetch_for(channel: Channel) -> Result<Pins, String> {
       },
       None => phoenix_runtime::update::discord_builds_of(channel),
    }
-   .map_err(|err| err.to_string())?;
+   .map_err(|err| match err {
+      phoenix_runtime::fetch::FetchError::Status { status: 404, .. } => {
+         format!("{} has no published discord.json (HTTP 404)", channel.label())
+      },
+      other => other.to_string(),
+   })?;
    Pins::parse(&body)
 }
 

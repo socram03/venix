@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - prerelease
     paths-ignore:
       - "**.md"
       - "venix/**"
@@ -13,6 +14,11 @@ on:
       - ".github/workflows/venix-plugins.yml"
       - ".github/workflows/upstream-sync.yml"
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Publish this build to Prerelease only
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,8 +40,13 @@ jobs:
         with:
           fetch-depth: 2
       - id: ver
+        env:
+          PRERELEASE: ${{ github.ref == 'refs/heads/prerelease' || inputs.prerelease }}
         run: |
           ver=$(TZ=UTC0 git log -1 --no-show-signature --format=%cd-%h --date=format-local:%Y.%m.%d.%H%M)
+          if [[ "$PRERELEASE" == true ]]; then
+            ver="$ver-pre.$GITHUB_RUN_NUMBER"
+          fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
 
@@ -97,60 +108,9 @@ jobs:
       - name: Assemble Pages site and verify markers
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib, shutil, zlib
-
-          version = os.environ["VERSION"]
-          marker = f"phoenix-version:{version};".encode()
-
-          site = pathlib.Path("site")
-          plugins = site / "plugins"
-          plugins.mkdir(parents=True, exist_ok=True)
-          (site / ".nojekyll").write_text("")
-
-          release_dir = pathlib.Path("release-assets")
-          release_dir.mkdir(parents=True, exist_ok=True)
-
-          loaders = {
-              "libphoenix-macos-arm64.dylib": pathlib.Path("artifacts/macos-arm64/libphoenix-macos-arm64.dylib"),
-              "phoenix-windows-x86_64.dll": pathlib.Path("artifacts/windows-x86_64/phoenix-windows-x86_64.dll"),
-          }
-          launchers = {
-              "sunbird-windows-x86_64.exe": pathlib.Path("artifacts/windows-x86_64/sunbird-windows-x86_64.exe"),
-              "sunbird-macos.sh": pathlib.Path("scripts/sunbird-macos.sh"),
-          }
-
-          loader_crcs = {}
-          for name, src in loaders.items():
-              data = src.read_bytes()
-              assert marker in data, f"{name} is missing marker {marker!r}"
-              loader_crcs[name] = zlib.crc32(data) & 0xFFFFFFFF
-              shutil.copy2(src, plugins / name)
-              shutil.copy2(src, release_dir / name)
-
-          launcher_crcs = {}
-          for name, src in launchers.items():
-              data = src.read_bytes()
-              launcher_crcs[name] = zlib.crc32(data) & 0xFFFFFFFF
-              shutil.copy2(src, release_dir / name)
-              if name.endswith(".sh"):
-                  shutil.copy2(src, plugins / name)
-
-          manifest = {
-              "loader": version,
-              "loader_crcs": loader_crcs,
-              "launcher_crcs": launcher_crcs,
-              "plugins": {},
-              "wasm_plugins": {},
-              "plugin_versions": {},
-          }
-          text = json.dumps(manifest, indent=2) + "\n"
-          (site / "version.json").write_text(text)
-          (release_dir / "version.json").write_text(text)
-
-          print(text)
-          PY
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/venix-release.py
 
       - name: Publish GitHub Release
         env:
@@ -158,12 +118,16 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          channel=--latest
+          if [[ "$VERSION" == *-pre.* ]]; then
+            channel=--prerelease
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
               --title "Venix Sunbird ($VERSION)" \
-              --latest \
+              --target "$GITHUB_SHA" "$channel" \
               --generate-notes
           fi
 

@@ -105,8 +105,7 @@ pub fn decide(
       (Channel::Stable, Err(_)) => return Verdict::Switch,
       (Channel::Prerelease, Err(err)) => {
          return Verdict::Refuse(format!(
-            "Couldn't check which Discord build {label} needs ({err}). Sunbird stays on Stable; \
-             try again when you're online."
+            "Couldn't check the Discord build for {label}. {err}. Sunbird stays on Stable."
          ));
       },
       (_, Ok(pins)) => pins,
@@ -773,7 +772,7 @@ mod tests {
       let pins = pins("2.0.100825");
       assert!(matches!(
          to_prerelease(Some("0.1.0.2498"), Err("HTTP 404"), Updater::Sunbird),
-         Verdict::Refuse(why) if why.contains("HTTP 404")
+         Verdict::Refuse(why) if why.contains("HTTP 404") && !why.contains("online")
       ));
       assert!(matches!(
          to_prerelease(Some("0.1.0.2498"), Ok(&pins), Updater::Discord),
