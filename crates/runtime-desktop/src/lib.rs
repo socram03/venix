@@ -500,9 +500,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
    located::prefetch(&ix);
-   feature("access_gate", || {
-      let _ = open_access_gate(&image, &ix);
-   });
+   critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image, &ix);
    match config::read(home) {
       Some(config) if config.patch_build_expiry => {
@@ -731,6 +729,9 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
 /// login on it. One function reads it (1 blocked, 2 no gate, also what a
 /// missing value reads as), and the gate is only considered while it is not 2:
 /// its small caller is `signed_in && access(..) != 2`. This makes it return 2.
+/// 2.0.101989 moves the read into `client_access.rs` and answers a `Gate`
+/// struct through the hidden return slot, so that form is filled with the
+/// "no gate" tag 2 and a zeroed rest instead.
 /// Discord settles on the gate within its first frames, so the loader calls
 /// this from `DllMain` or the constructor, before Discord's own code.
 fn open_access_gate(
@@ -739,18 +740,46 @@ fn open_access_gate(
 ) -> Result<(), String> {
    /// `mov al, 2; ret`
    const ALLOWED: [u8; 3] = [0xB0, 0x02, 0xC3];
+   /// `mov byte ptr [rdi], 2; mov qword ptr [rdi+8], 0; mov qword ptr
+   /// [rdi+0x10], 0; mov rax, rdi; ret`, the `SysV` x86-64 return slot.
+   const SYSV_SLOT: [u8; 23] = [
+      0xC6, 0x07, 0x02, 0x48, 0xC7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x47, 0x10,
+      0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF8, 0xC3,
+   ];
+   /// `mov byte ptr [rcx], 2; mov qword ptr [rcx+8], 0; mov qword ptr
+   /// [rcx+0x10], 0; mov rax, rcx; ret`, the Win64 return slot.
+   const WIN64_SLOT: [u8; 23] = [
+      0xC6, 0x01, 0x02, 0x48, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x41, 0x10,
+      0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC8, 0xC3,
+   ];
+   /// `mov w9, #2; strb w9, [x8]; stp xzr, xzr, [x8, #8]; mov x0, x8; ret`,
+   /// the arm64 return slot.
+   const SLOT: [u8; 20] = [
+      0x49, 0x00, 0x80, 0x52, 0x09, 0x01, 0x00, 0x39, 0x1F, 0xFD, 0x00, 0xA9, 0xE0, 0x03, 0x08,
+      0xAA, 0xC0, 0x03, 0x5F, 0xD6,
+   ];
 
-   let allowed = if X86_CODE {
-      &ALLOWED[..]
-   } else {
-      &phoenix_sigs::locate::NO_GATE[..]
-   };
-   let access = located::ACCESS_GATE
+   let gate = located::ACCESS_GATE
       .get(ix)
       .inspect_err(|err| log::warn!("access gate: {err}, leaving it"))?;
+   let allowed: &[u8] = if gate.slot {
+      if X86_CODE {
+         if cfg!(windows) {
+            &WIN64_SLOT
+         } else {
+            &SYSV_SLOT
+         }
+      } else {
+         &SLOT
+      }
+   } else if X86_CODE {
+      &ALLOWED
+   } else {
+      &phoenix_sigs::locate::NO_GATE
+   };
    // SAFETY: Discord's own code, written from `DllMain` or the constructor
    // before it runs.
-   match unsafe { image.write_code(access, allowed) } {
+   match unsafe { image.write_code(gate.site, allowed) } {
       Ok(()) => {
          log::info!("access gate: open");
          Ok(())
