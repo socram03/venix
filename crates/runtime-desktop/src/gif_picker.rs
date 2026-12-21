@@ -68,6 +68,9 @@ const POSITION_ABSOLUTE: u8 = 1;
 const SELECT_REMS: f32 = 10.0;
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   // The search locator reads the front page's original entry. Resolve it
+   // before the front page hook rewrites that entry in the live image.
+   let search = crate::located::get("gif_picker::gif_search", || gif_picker::gif_search(ix));
    hook_front_page(image, ix);
    let found = match crate::located::get("gif_picker::gif_picker", || gif_picker::gif_picker(ix)) {
       Ok(found) => found,
@@ -76,7 +79,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   hook_search(image, ix, found.render);
+   hook_search(image, search, found.render);
    // Call-site hooks only rewrite x86 calls, and arm64 keeps the bar hook.
    if let Some(site) = found.header_row.filter(|_| crate::X86_CODE) {
       // SAFETY: runs from `prepare` before Discord's threads, and `row` takes
@@ -180,8 +183,12 @@ thread_local! {
    static SPAWNED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn hook_search(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render: usize) {
-   let found = match crate::located::get("gif_picker::gif_search", || gif_picker::gif_search(ix)) {
+fn hook_search(
+   image: &Image<'static>,
+   search: phoenix_sigs::Found<gif_picker::GifSearch>,
+   render: usize,
+) {
+   let found = match search {
       Ok(found) => found,
       Err(err) => {
          log::warn!("gif picker: {err}, a provider change goes back to the picker's front page");
