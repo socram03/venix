@@ -64,7 +64,6 @@ pub enum ClickFlag {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FavoriteMedia {
    pub build:               usize,
-   pub string_from_slice:   usize,
    pub accessory:           usize,
    pub gif_format:          u8,
    pub animated_call:       usize,
@@ -73,6 +72,8 @@ pub struct FavoriteMedia {
    pub embed_animated_call: usize,
    pub animated_test:       AnimatedTest,
    pub render:              usize,
+   /// Extra argument immediately before the final accessory context.
+   pub extended_render:     bool,
    pub clickable:           usize,
    pub click_flag:          ClickFlag,
    pub animation:           usize,
@@ -321,15 +322,14 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       gif,
    } = media_layout(ix)?;
 
-   let (build, attachment, animated_test) = media_builder(ix, &gif)?;
-   let string_from_slice = string_constructor(ix, attachment)?;
+   let (build, animated_test) = media_builder(ix, &gif)?;
    let (animated_call, embed_animated_call) = match animated_test {
       Ok(test) => (animated_check(build, test)?, embed_animated_check(ix, build, test)?),
       Err(()) => extension_checks(ix, abi, build)?,
    };
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated).ok();
-   let render = attachment_renderer(ix, animation)?;
+   let (render, extended_render) = attachment_renderer(ix, animation)?;
    let poster = video
       .as_ref()
       .and_then(|video| poster_star(ix, abi, render, video).ok());
@@ -345,7 +345,6 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    ])?;
    Ok(FavoriteMedia {
       build: build.start,
-      string_from_slice,
       accessory,
       gif_format,
       animated_call,
@@ -355,6 +354,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
          Err(()) => AnimatedTest::Extension,
       },
       render,
+      extended_render,
       clickable,
       click_flag,
       animation,
@@ -482,7 +482,11 @@ fn shared_video_star(ix: &Index<'_>, abi: Abi, method: usize, tag: u32) -> Found
       .one("video element id renders")?
       .start;
    let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
-   let flow = body.flow(ix);
+   let flow = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      body.video_flow(ix, render)?
+   } else {
+      body.flow(ix)
+   };
    let slots = ix.image.pointers_to(method);
    let calls = flow
       .calls
@@ -576,7 +580,7 @@ fn video_parts(
    let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
       return Err("video accessory id is not a field".to_owned());
    };
-   let (finish, children) = player_finish(body, flow, out)?;
+   let (finish, children) = player_finish(ix, body, flow, out)?;
    let (src, size) = match props {
       Some(props) => props,
       None => media_args(flow, id)?,
@@ -645,7 +649,7 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
 /// The render's `into_any(out, root)` calls on its return slot each follow
 /// a `children` call. The animated branch's pushes the accessory from the
 /// selector's `out` slot; the player branch's never reads it.
-fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
+fn player_finish(ix: &Index<'_>, body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
    let mut player = Vec::new();
    let mut animated = 0;
    for (at, call) in flow.calls.iter().enumerate() {
@@ -658,6 +662,13 @@ fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
       ) else {
          continue;
       };
+      // The player and animated roots both come from children(out, root,
+      // child). A third early-return branch only constructs an empty Div.
+      if matches!(ix.isa, Isa::X86_64 { win64: true })
+         && (last.int(0) != call.int(1) || !matches!(last.int(2), Some(Val::Frame(_))))
+      {
+         continue;
+      }
       if (earlier.index..last.index).any(|n| body.slot(n) == Some(out)) {
          animated += 1;
       } else {
@@ -756,12 +767,15 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
 /// Discord's attachment media renderer. Its thirteenth argument asks for
 /// animated playback, the only route to the animated component that draws the
 /// GIF star; without it every item becomes a plain image.
-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<usize> {
-   Ok(ix
+fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<(usize, bool)> {
+   let matches = ix
       .literal(b"media-{}")
-      .filter(|func| renderer_abi(ix, *func, animation))
-      .one("attachment media renderer")?
-      .start)
+      .iter()
+      .filter_map(|func| renderer_abi(ix, *func, animation).map(|extra| (func.start, extra)))
+      .collect();
+   let (render, extended) = only(matches, "attachment media renderer")?;
+   locate::hookable(ix, render)?;
+   Ok((render, extended))
 }
 
 /// The renderer's media wrapper takes `!playing` as its first byte argument:
@@ -833,34 +847,44 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, C
    only(found, "attachment media click wrappers")
 }
 
-/// The renderer takes seventeen arguments, three of them floats: it reads the
-/// last from the stack, a byte from the thirteenth (the playback flag) and
-/// tests the `MediaItem`'s optional animation.
-fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
-   let (ints, play) = match ix.isa {
-      Isa::X86_64 { win64: true } => (17, 0x68),
-      _ => (14, 0x20),
-   };
+/// The renderer takes seventeen arguments (eighteen on newer Win64), including
+/// three floats. It reads the context from the last slot, a playback byte from
+/// the thirteenth and tests the `MediaItem`'s optional animation.
+fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
+   let win64 = matches!(ix.isa, Isa::X86_64 { win64: true });
+   let (ints, play) = if win64 { (17, 12) } else { (14, 9) };
    let steps = func.steps();
+   let arity = locate::stack_arity(ix, &func)?;
+   let extended = win64 && arity == 18;
+   if arity != ints && !extended {
+      return None;
+   }
    let mut reads_play = false;
+   let mut reads_extra = false;
+   let mut reads_context = false;
    crate::index::flow::walk(ix.isa, &steps, |_, step, vals| {
       if let Op::Load {
          base,
          offset,
-         size: 1,
+         size,
          ..
       } = step.op
          && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
+         && matches!(step.native, Native::X86(Mnemonic::Mov))
       {
-         reads_play |= at + offset == play && matches!(step.native, Native::X86(Mnemonic::Mov));
+         let slot = locate::stack_arg(ix, at + offset);
+         reads_play |= size == 1 && slot == Some(play);
+         reads_extra |= size == 1 && slot == Some(16);
+         reads_context |= size == 8 && slot == Some(arity - 1);
       }
    });
-   reads_play
-      && locate::stack_arity(ix, &func) == Some(ints)
+   (reads_play
+      && (!extended || (reads_context && reads_extra))
       && steps.iter().any(|s| {
          matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
             if usize::try_from(offset).ok() == Some(animation))
-      })
+      }))
+      .then_some(extended)
 }
 
 /// The selector `(out, window, metadata, id, format, allowed, selected,
@@ -918,8 +942,8 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
       .any(|at| ix.image.read(at, prefix.len()) == Some(prefix))
 }
 
-/// The media list builder, its callee building an attachment's favorite and
-/// its animated format test. The last two check the URL's extension: up to
+/// The media list builder and its animated format test. The test and the
+/// attachment favorite builder both check the URL's extension: up to
 /// build 2383 each loads `gif`, `webp` and `avif` itself (Windows merges them
 /// into one literal, Linux keeps them apart), while 2498 checks only `gif`, in
 /// one `(url, animated)` helper the favorite builder calls and the test jumps
@@ -929,7 +953,7 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
 fn media_builder<'a>(
    ix: &'a Index<'a>,
    gif: &GifLayout,
-) -> Found<(Func<'a>, Func<'a>, Result<usize, ()>)> {
+) -> Found<(Func<'a>, Result<usize, ()>)> {
    let checks = ix
       .literal(b"gif")
       .filter(|func| loads_prefix(ix, func, b"gif"));
@@ -974,14 +998,14 @@ fn media_builder<'a>(
       let build = builders()
          .filter(|func| !extension_calls(ix, abi, func.start).is_empty())
          .one("media list builder")?;
-      return Ok((build, attachment, Err(())));
+      return Ok((build, Err(())));
    };
    let calls = build.calls();
    let test = tests
       .into_iter()
       .filter(|test| calls.contains(test))
       .collect();
-   Ok((build, attachment, Ok(only(test, "animated format check")?)))
+   Ok((build, Ok(only(test, "animated format check")?)))
 }
 
 /// The sites in `func` that call a helper with `("gif", 3)` as its third
@@ -1323,13 +1347,27 @@ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize)
       .filter_map(|helper| {
          let body = Body::at(ix, abi, helper)?;
          let flow = body.flow(ix);
-         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
+         let id = cover_id(ix, abi, &flow, shared).ok()?;
+         let site = cover(&body, &flow, id).ok()?;
+         let child = matches!(ix.isa, Isa::X86_64 { win64: true })
+            && site != at_usize(body.code.get(flow.calls.get(id)?.index)?.ip()).ok()?;
+         Some((site, child))
       })
       .collect::<Vec<_>>();
    if sites.is_empty() {
       return inline;
    }
-   only(sites, "play cover helpers")
+   // A second Win64 helper names the hover group but never adds a child.
+   // Prefer a unique child adder, keeping the ID fallback for older builds.
+   cover_site(&sites)
+}
+
+fn cover_site(sites: &[(usize, bool)]) -> Found<usize> {
+   let has_child = sites.iter().any(|&(_, child)| child);
+   only(
+      sites.iter().filter_map(|&(site, child)| (child == has_child).then_some(site)).collect(),
+      "play cover helpers",
+   )
 }
 
 const PLAY_COVER: &[u8] = b"attachment-play-cover";
@@ -1787,69 +1825,6 @@ fn element_size(ix: &Index<'_>, abi: Abi, push: usize) -> Found<usize> {
       .ok_or_else(|| "component element size is unknown".to_owned())
 }
 
-/// The one callee of `attachment` called exactly twice by it and its callees,
-/// making the favorite's two Strings: both from `attachment` up to build
-/// 2383, the source through a media proxy helper that falls back to the
-/// constructor on 2498. Linux and macOS builds put unwind cleanup after the
-/// return, so only calls before it count. 101557 inlines the constructor, so
-/// the two twice-called callees are its allocation and copy.
-fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
-   let direct = returning_calls(attachment);
-   let calls = direct
-      .iter()
-      .filter_map(|&callee| ix.function(callee))
-      .flat_map(returning_calls)
-      .chain(direct.iter().copied())
-      .collect::<Vec<_>>();
-   let twice = direct
-      .iter()
-      .copied()
-      .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)
-      .collect::<Vec<_>>();
-   let abi = Abi::of(ix.isa)?;
-   if let [constructor] = twice[..]
-      && copies_slice(ix, abi, constructor)
-   {
-      return Ok(constructor);
-   }
-   twice
-      .iter()
-      .find_map(|&alloc| inlined_string_constructor(ix, abi, alloc))
-      .ok_or_else(|| format!("twice-called String constructor matched {} times", twice.len()))
-}
-
-/// Whether `func`, taking `(out, ptr, len)`, copies `len` bytes from `ptr`.
-fn copies_slice(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
-   Body::at(ix, abi, func).is_some_and(|body| {
-      body.flow(ix).calls.iter().any(|call| {
-         call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
-      })
-   })
-}
-
-/// The lowest of the small `(out, ptr, len) -> out` functions that allocate
-/// `len` bytes with `alloc` and copy `ptr` into them, the constructor most
-/// callers inline.
-fn inlined_string_constructor(ix: &Index<'_>, abi: Abi, alloc: usize) -> Option<usize> {
-   let mut found = ix
-      .call_sites(alloc)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|func| func.size() <= 256)
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   found.into_iter().find(|&start| {
-      copies_slice(ix, abi, start)
-         && Body::at(ix, abi, start).is_some_and(|body| {
-            body.flow(ix).calls.iter().any(|call| {
-               call.target == Some(alloc) && call.int(1) == Some(Val::Arg(2))
-            })
-         })
-   })
-}
-
 /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the
 /// builder that also loads `size` as an argument. 101557 grows and frees the
 /// `Vec` through generic helpers, so its small callees pass `size` beside the
@@ -1918,9 +1893,19 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 #[cfg(test)]
 mod tests {
    use super::{
+      cover_site,
       gif_size,
       validate_ranges,
    };
+
+   #[test]
+   fn prefer_the_only_cover_with_children_and_reject_ambiguous_sites() {
+      assert_eq!(cover_site(&[(1, false)]), Ok(1));
+      assert_eq!(cover_site(&[(1, false), (2, true)]), Ok(2));
+      assert!(cover_site(&[(1, true), (2, true)]).is_err());
+      assert!(cover_site(&[(1, false), (2, false)]).is_err());
+      assert!(cover_site(&[]).is_err());
+   }
 
    #[test]
    fn media_fields_cannot_overlap_or_leave_the_allocation() {

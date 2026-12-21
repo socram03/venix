@@ -25,6 +25,7 @@ use crate::{
       Func,
       Index,
       Isa,
+      Op,
    },
 };
 
@@ -315,8 +316,29 @@ impl Body {
 
    /// Follows values through the body in order. Control flow is not
    /// merged: after a jump or return only callee-saved registers keep theirs.
-   #[expect(clippy::too_many_lines, reason = "one pass over each instruction kind")]
    pub fn flow(&self, ix: &Index<'_>) -> Flow {
+      self.track(ix, &HashMap::new())
+   }
+
+   /// A video render can reuse its saved component register on an early
+   /// return path. Recover component references only where all incoming
+   /// branches agree that the address still refers to that argument.
+   pub fn video_flow(&self, ix: &Index<'_>, render: usize) -> Found<Flow> {
+      let arg = ix.isa.arg(super::COMPONENT).ok_or("missing component register")?;
+      let steps = crate::locate::seeded_steps(ix, ix.func(render)?.steps(), &[(arg, 0)]);
+      let mut reads = HashMap::new();
+      crate::index::flow::walk(ix.isa, &steps, |_, step, regs| {
+         if let Op::Offset { base, .. } | Op::Load { base, .. } = step.op
+            && regs[usize::from(base)] == crate::index::flow::Val::Stack(crate::locate::ARG)
+         {
+            reads.insert(step.at as u64, Val::Arg(super::COMPONENT));
+         }
+      });
+      Ok(self.track(ix, &reads))
+   }
+
+   #[expect(clippy::too_many_lines, reason = "one pass over each instruction kind")]
+   fn track(&self, ix: &Index<'_>, reads: &HashMap<u64, Val>) -> Flow {
       let abi = self.abi;
       let mut state = State::default();
       for (n, &reg) in abi.regs.iter().enumerate() {
@@ -330,6 +352,12 @@ impl Body {
       let mut flow = Flow::default();
       let mut info = InstructionInfoFactory::new();
       for (n, insn) in self.code.iter().enumerate() {
+         if let Some(&arg) = reads.get(&insn.ip())
+            && insn.memory_base().is_gpr64()
+            && insn.op1_kind() == OpKind::Memory
+         {
+            state.regs.insert(insn.memory_base().full_register(), arg);
+         }
          let depth = self.depth.get(n).copied().flatten();
          // A struct built in the frame is often filled through a register
          // holding its address.

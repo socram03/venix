@@ -10,10 +10,12 @@ use crate::{
       Func,
       Funcs,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
       Step,
+      Value,
       flow::{
          self,
          Val,
@@ -21,10 +23,17 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{Ptr, Scalar},
+      },
+      arg_offset,
+      element_slots,
       kept,
       memory_operand,
       passes_on,
       regs_of,
+      seeded_steps,
       stack_arg,
    },
    only,
@@ -95,7 +104,8 @@ const ATLAS: &[u8] = b"the atlas built no tile";
 
 /// Locates [`Paints`].
 ///
-/// The scene takes each kind of primitive through a copy of one generic
+/// On Win64 a shared insert can take a tagged primitive instead (see [`scene_tags`]).
+/// Otherwise the scene takes each kind of primitive through a copy of one generic
 /// insert, so the copies call the same functions in the same order.
 /// `paint_image` is the function in `window.rs` that names [`ATLAS`] and
 /// calls one of them, and `paint_glyph` the other `window.rs` function that
@@ -129,6 +139,9 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
          Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
       })
       .collect::<Vec<_>>();
+   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      return tagged_paints(ix, image);
+   }
    let [(ref inserts, glyph)] = found[..] else {
       return Err(format!(
          "paint_image and paint_glyph share {} inserts",
@@ -147,14 +160,7 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    let quads = painters
       .iter()
       .copied()
-      .filter_map(|func| {
-         let steps = func.steps();
-         let read = (1..8)
-            .filter(|&index| reads(ix, &steps, index) != (0, false))
-            .collect::<Vec<_>>();
-         let index = crate::one("quad", &read).ok()?;
-         Some((func, index, quad_shape(ix, &func, ix.isa.arg(index)?).ok()?))
-      })
+      .filter_map(|func| quad_candidate(ix, func))
       .collect::<Vec<_>>();
    let (quad, quad_arg, shape) = crate::one("paint_quad", &quads)?;
    for func in [&glyph, &image, &svg, &quad] {
@@ -176,11 +182,162 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    })
 }
 
+fn quad_candidate<'a>(ix: &Index<'_>, f: Func<'a>) -> Option<(Func<'a>, usize, QuadShape)> {
+   let steps = f.steps();
+   let read = (1..element_slots(ix.isa))
+      .filter(|&index| reads(ix, &steps, index) != (0, false))
+      .collect::<Vec<_>>();
+   let index = crate::one("quad", &read).ok()?;
+   Some((f, index, quad_shape(ix, &f, ix.isa.arg(index)?).ok()?))
+}
+
+/// Recent Win64 builds use a single scene insert taking a tagged primitive.
+/// Group calls by the scene field of the incoming window and the insert target.
+/// Recover the variant tags from stores to the stack object passed as argument 1.
+fn scene_tags(ix: &Index<'_>, f: &Func<'_>) -> HashMap<(usize, isize), Vec<u64>> {
+   let mut tags = HashMap::<_, Vec<_>>::new();
+   let (Some(window), Some(item)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return tags;
+   };
+   let steps = seeded_steps(ix, f.steps(), &[(window, 0)]);
+   let mut stores = Vec::new();
+   flow::walk(ix.isa, &steps, |i, step, regs| {
+      match step.op {
+         Op::Store {
+            base,
+            offset,
+            value: Value::Imm(tag),
+            size: 8,
+         }
+            if let Val::Stack(at) = regs[usize::from(base)] => {
+            stores.push((at + offset, tag, i));
+         },
+         Op::Call(target) => {
+            if let Some(scene) = arg_offset(regs[usize::from(window)])
+               && scene > 0
+               && let Val::Stack(slot) = regs[usize::from(item)]
+               && slot < 0
+            {
+               let entry = tags.entry((target, scene)).or_default();
+               // A glyph's two branches write different tags and then join
+               // at the same call. Ignore overwritten stores to reused slots.
+               let mut writes = stores.iter().rev().filter(|&&(at, ..)| at == slot);
+               if let Some(&(_, last, pos)) = writes.next() {
+                  entry.push(last);
+                  for &(_, tag, at) in writes {
+                     if let Op::Jump(join) = steps[at + 1].op
+                        && steps[pos + 1..=i].iter().any(|s| s.at == join)
+                     {
+                        entry.push(tag);
+                     }
+                  }
+               }
+            }
+            stores.clear();
+         },
+         _ => {},
+      }
+   });
+   tags.retain(|_, values| {
+      values.sort_unstable();
+      values.dedup();
+      !values.is_empty()
+   });
+   tags
+}
+
+/// A cold branch after an epilogue can still pass the original corners to
+/// the radius clamp. Follow the branch joins, not the linear register state
+/// after the pops. Require the same exact four-float footprint as `subject`.
+fn image_corners(ix: &Index<'_>, image: &Func<'_>) -> Found<usize> {
+   let mut found = Vec::new();
+   let steps = image.steps();
+   for index in 1..element_slots(ix.isa) {
+      let (mut within, mut past) = reads(ix, &steps, index);
+      if let Some(arg) = ix.isa.arg(index) {
+         let seeded = seeded_steps(ix, steps.clone(), &[(arg, 0)]);
+         flow::walk(ix.isa, &seeded, |_, step, regs| {
+            if let Op::Call(target) = step.op {
+               for reg in (0..4).filter_map(|i| ix.isa.arg(i)) {
+                  if arg_offset(regs[usize::from(reg)]) == Some(0)
+                     && let Ok(callee) = ix.func(target)
+                  {
+                     let read = reads_through(ix, &callee.steps(), reg, false);
+                     within |= read.0;
+                     past |= read.1;
+                  }
+               }
+            }
+         });
+      }
+      if within == u16::MAX && !past {
+         found.push(index);
+      }
+   }
+   crate::one("paint_image's corners", &found)
+}
+
+fn tagged_paints(ix: &Index<'_>, image: Func<'_>) -> Found<Paints> {
+   let scenes = scene_tags(ix, &image);
+   let [(&key, tags)] = scenes.iter().collect::<Vec<_>>()[..] else {
+      return Err(format!("paint_image has {} tagged inserts", scenes.len()));
+   };
+   let image_tag = crate::one("image primitive", tags)?;
+   let painters = ix.func(key.0)?.callers().iter()
+      .filter(|f| f.start != image.start)
+      .filter_map(|&f| Some((f, scene_tags(ix, &f).remove(&key)?)))
+      .collect::<Vec<_>>();
+   let glyphs = painters.iter()
+      .filter(|(f, kinds)| {
+         kinds.len() == 2 && !kinds.contains(&image_tag)
+            && kept(ix, f, ix.isa.int_arg(1, 2), 24)
+            && kept(ix, f, ix.isa.int_arg(2, 2), 24)
+      })
+      .collect::<Vec<_>>();
+   let (glyph, shared) = crate::one("paint_glyph", &glyphs)?;
+   let svgs = painters.iter()
+      .filter(|(_, kinds)| matches!(kinds.as_slice(), [tag] if shared.contains(tag)))
+      .map(|(f, _)| *f)
+      .collect::<Vec<_>>();
+   let svg = crate::one("paint_svg", &svgs)?;
+   let quads = painters.iter()
+      .filter(|(_, kinds)| {
+         matches!(kinds.as_slice(), [tag] if *tag != image_tag && !shared.contains(tag))
+      })
+      .filter_map(|(f, _)| quad_candidate(ix, *f))
+      .collect::<Vec<_>>();
+   let (quad, quad_arg, shape) = crate::one("paint_quad", &quads)?;
+   let subject = [
+      subject(ix, &glyph.steps(), "paint_glyph's color")?,
+      image_corners(ix, &image)?,
+      subject(ix, &svg.steps(), "paint_svg's color")?,
+      quad_arg,
+   ];
+   Abi::plain(&[Ptr, Scalar, Scalar, Scalar]).check(ix, "paint_glyph", glyph.start)?;
+   for (name, f) in [
+      ("paint_glyph", glyph),
+      ("paint_image", &image),
+      ("paint_quad", &quad),
+      ("paint_svg", &svg),
+   ] {
+      super::hookable(ix, f.start)?;
+      passes_on(ix, f).map_err(|err| format!("{name}: {err}"))?;
+   }
+   Ok(Paints {
+      glyph: glyph.start,
+      image: image.start,
+      svg: svg.start,
+      quad: quad.start,
+      subject,
+      shape,
+   })
+}
+
 /// The pointer a rule changes in a paint function: the one argument through
 /// which it, or a function it hands it to, reads exactly the 16 bytes of an
 /// `Hsla` or a set of corners. Bounds and a matrix lead to more ([`reads`]).
 fn subject(ix: &Index<'_>, steps: &[Step], what: &str) -> Found<usize> {
-   let found = (1..8)
+   let found = (1..element_slots(ix.isa))
       .filter(|&index| reads(ix, steps, index) == (u16::MAX, false))
       .collect::<Vec<_>>();
    crate::one(what, &found)

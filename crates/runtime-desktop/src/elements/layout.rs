@@ -103,19 +103,22 @@ fn adding() -> bool {
    ADDING.try_with(Cell::get).is_ok_and(|count| count > 0)
 }
 
-/// `(engine, &mut Style, rem, scale, children, count)`, the rem size and
+/// `(engine, [id,] &mut Style, rem, scale, children, count)`, the rem size and
 /// scale floats.
 ///
 /// # Safety
 /// `call` is Discord's, of the layout engine's entry.
 unsafe fn request_layout(call: Call) -> usize {
-   let rem = call.float(0, 2);
+   let extra = usize::from(FOUND.get().is_some_and(|found| found.nodes.has_id));
+   let rem = call.float(0, 2 + extra);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
    }
    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
    // children.
-   guard("styling a layout node", || unsafe { style_node(call.x[1], call.int(3, 2)) });
+   guard("styling a layout node", || unsafe {
+      style_node(call.x[1 + extra], call.int(3 + extra, 2));
+   });
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
 }
@@ -1132,6 +1135,8 @@ mod tests {
    /// frame, even inside one.
    #[test]
    fn a_hook_with_no_rules_passes_every_register_on() {
+      // Recording would make the layout hook read our dummy registers as pointers.
+      let _guard = crate::mana_theme::tests::TEST_LOCK.lock().expect("inspection off");
       thread_local! {
          static CALLS: Cell<Vec<Call>> = const { Cell::new(Vec::new()) };
       }
@@ -1143,7 +1148,7 @@ mod tests {
       }
       let original = hook!("original", note).detour as *mut std::ffi::c_void;
       let passed = Call {
-         x: [1, 2, 3, 4, 5, 6, 7, 8],
+         x: std::array::from_fn(|at| at + 1),
          d: std::array::from_fn(|at| f64::from(9 + u8::try_from(at).unwrap_or(0))),
       };
       FRAMES.set(vec![Frame::default()]);

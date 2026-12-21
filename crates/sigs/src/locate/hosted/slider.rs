@@ -13,6 +13,7 @@ use crate::{
    Found,
    index::{
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -22,6 +23,10 @@ use crate::{
       },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg,
+      },
       fields,
       hosted::{
          Stored,
@@ -139,11 +144,40 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
 /// The `Slider::new` the page loading `anchor` calls with it as the id, or
 /// `None` when the page inlines it.
 fn new_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<usize>> {
+   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
+   // Newer Win64 embeds the id at the start of other, longer keys too.
+   // Only a call taking the exact slice and initializing the mark vector
+   // and slider flags identifies the constructor.
+   if matches!(ix.isa, Isa::X86_64 { win64: true }) && ix.text(anchor).len() > 1 {
+      let mut found = Vec::new();
+      for hit in ix.text(anchor) {
+         for page in ix.loaders(hit..hit + 1).iter() {
+            for call in super::calls_from(ix, page, hit)? {
+               if is_addr(call.args[0], hit)
+                  && call.args[1] == Val::Imm(len)
+                  && flags(ix, call.callee).is_ok()
+                  && empty_vec(ix, call.callee, MARK_ALIGN)
+                     .or_else(|_| dangling(ix, call.callee))
+                     .is_ok()
+               {
+                  found.push(call.callee);
+               }
+            }
+         }
+      }
+      found.sort_unstable();
+      found.dedup();
+      let new = crate::one("Slider::new", &found)?;
+      if crate::locate::stack_arity(ix, &ix.func(new)?).is_some() {
+         return Err("Slider::new takes extra arguments".to_owned());
+      }
+      Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Ptr]).check(ix, "Slider::new", new)?;
+      return Ok(Some(new));
+   }
    let (page, hit, calls) = anchored_calls(ix, anchor)?;
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
    calls
       .iter()
       .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))

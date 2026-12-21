@@ -13,6 +13,13 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
+      Op,
+      flow,
+   },
+   locate::abi::{
+      Abi,
+      Arg::{Ptr, Scalar},
    },
 };
 
@@ -35,7 +42,7 @@ pub struct PendingDelete {
    /// when it recorded nothing, which every caller handles.
    pub record: usize,
    /// `fn(store, channel: u64, message: u64)`, which takes a confirmed
-   /// delete's message out of the store. The startup replay calls it too.
+   /// delete's message out of the store. The startup replay can inline it.
    pub remove: usize,
    /// A copy of `remove` only the startup replay calls (macOS x86-64
    /// 2.0.101557), with `remove`'s signature.
@@ -123,17 +130,72 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    if removes.is_empty() {
       removes = confirmed_removes(ix, &replay, &replayed, &messages, &steps);
    }
+   if removes.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      removes.extend(steps.iter().copied().filter(|step| {
+         messages.contains(step)
+            && ix.func(*step).is_ok_and(|func| inlined_replay(ix, &func, &replay, &replayed))
+      }));
+   }
    let [remove] = removes[..] else {
       return Err(format!(
          "pending delete removal matched {} times",
          removes.len()
       ));
    };
+   if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      Abi::plain(&[Ptr, Scalar, Scalar, Ptr]).check(ix, "pending record", record.start)?;
+      Abi::plain(&[Ptr, Scalar, Scalar]).check(ix, "pending removal", remove)?;
+      if crate::locate::stack_arity(ix, &record).is_some()
+         || crate::locate::stack_arity(ix, &ix.func(remove)?).is_some()
+      {
+         return Err("pending delete has unexpected stack arguments".to_owned());
+      }
+   }
+   crate::locate::hookable(ix, record.start)?;
+   crate::locate::hookable(ix, remove)?;
    let replay_remove = replay_copy(ix, &replay, &replayed, &messages, remove)?;
+   if let Some(copy) = replay_remove {
+      crate::locate::hookable(ix, copy)?;
+   }
    Ok(PendingDelete {
       record: record.start,
       remove,
       replay_remove,
+   })
+}
+
+/// Win64 101989 inlines the removal into the startup replay. Its normal
+/// confirmation path still calls the standalone messages operation. Require
+/// the entire four-call sequence, a first helper private to these two paths,
+/// and the store, channel and message passed unchanged to the second helper.
+fn inlined_replay(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   replay: &Func<'_>,
+   replayed: &[usize],
+) -> bool {
+   let calls = func.calls();
+   let [first, second, _, _] = calls[..] else { return false };
+   if !replayed.windows(calls.len()).any(|w| w == calls) {
+      return false;
+   }
+   let Ok(helper) = ix.func(first) else { return false };
+   let callers = helper.callers();
+   if callers.len() != 2
+      || ![func.start, replay.start].iter().all(|at| callers.iter().any(|f| f.start == *at))
+   {
+      return false;
+   }
+   let steps = func.steps();
+   (0..3).all(|index| {
+      let Some(arg) = ix.isa.arg(index) else { return false };
+      let mut forwarded = false;
+      flow::follow(ix.isa, &steps, arg, |step, holds| {
+         if step.op == Op::Call(second) {
+            forwarded = holds(arg);
+         }
+      });
+      forwarded
    })
 }
 

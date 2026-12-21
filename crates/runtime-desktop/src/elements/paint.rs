@@ -97,7 +97,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
 ///
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
-unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
+unsafe fn repaint(kind: usize, x: &mut [usize; super::PLACES]) {
    let window = x[0];
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {

@@ -43,7 +43,8 @@ const SHORT: usize = 0x100;
 /// Where `Interactivity` keeps its listener `Vec`s.
 const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
 
-/// A `RefCell` borrow taken this many steps after the load of its `Rc`.
+/// The borrow check follows the load of the `Rc`. Win64 can schedule the
+/// bounds copy between checking the flag and setting it.
 const BORROW_REACH: usize = 8;
 
 /// `gpui::ScrollHandle`, an `Rc<RefCell<ScrollHandleState>>`, and where a
@@ -178,8 +179,11 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
       })
       .collect::<Vec<_>>();
    let (handle_at, handle, tracked, borrow) = loads.iter().find_map(|&(at, reg, offset)| {
-      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + BORROW_REACH)], reg)
-         .map(|flag| (at, reg, offset, flag))
+      borrows_mut(
+         &steps[at + 1..steps.len().min(at + 1 + 2 * BORROW_REACH)],
+         reg,
+      )
+      .map(|flag| (at, reg, offset, flag))
    })?;
    let scroll_offset = loads
       .iter()
@@ -197,13 +201,29 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
          _ => None,
       }
    };
+   let bounds = sized(16)?;
+   let max_offset = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      windows_range(&writes, bounds)?
+   } else {
+      sized(8)?
+   };
    Some(Clamp {
-      tracked:       usize::try_from(tracked).ok()?,
+      tracked: usize::try_from(tracked).ok()?,
       scroll_offset: usize::try_from(scroll_offset).ok()?,
-      borrow:        usize::try_from(borrow).ok()?,
-      bounds:        sized(16)?,
-      max_offset:    sized(8)?,
+      borrow: usize::try_from(borrow).ok()?,
+      bounds,
+      max_offset,
    })
+}
+
+/// The range follows the bounds as one word or two floats. An anchor index
+/// elsewhere in the handle can also be written as a word.
+fn windows_range(writes: &[(isize, usize)], bounds: usize) -> Option<usize> {
+   let range = bounds.checked_add(16)?;
+   let start = isize::try_from(range).ok()?;
+   (writes.contains(&(start, 8))
+      || (writes.contains(&(start, 4)) && writes.contains(&(start.checked_add(4)?, 4))))
+   .then_some(range)
 }
 
 /// The borrow flag of `RefCell::borrow_mut` on what `reg` points at: `cmp
@@ -220,15 +240,19 @@ fn borrows_mut(steps: &[Step], reg: Reg) -> Option<isize> {
          return None;
       };
       (base == reg
-         && steps[at + 1..].iter().any(|next| {
-            next.op
-               == Op::Store {
-                  value: Value::Imm(u64::MAX),
-                  base: reg,
-                  offset,
-                  size: 8,
-               }
-         }))
+         && at < BORROW_REACH
+         && steps[at + 1..]
+            .iter()
+            .take_while(|s| s.writes & (1 << reg) == 0)
+            .any(|next| {
+               next.op
+                  == Op::Store {
+                     value: Value::Imm(u64::MAX),
+                     base: reg,
+                     offset,
+                     size: 8,
+                  }
+            }))
       .then_some(offset)
    })
 }
@@ -243,18 +267,20 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
-   let mut half = None;
+   let mut half: Option<isize> = None;
    for step in steps {
       let here = accesses(ix, step)
          .into_iter()
          .filter_map(|access| {
             let at = bias.get(&access.base)?;
-            access.write.then_some((at + access.offset, access.size))
+            access
+               .write
+               .then_some((at.checked_add(access.offset)?, access.size))
          })
          .collect::<Vec<(isize, usize)>>();
       // macOS copies 16 bytes as two 8-byte stores in a row.
       match (half, &here[..]) {
-         (Some(low), &[(high, 8)]) if high == low + 8 => {
+         (Some(low), &[(high, 8)]) if low.checked_add(8) == Some(high) => {
             writes.pop();
             writes.push((low, 16));
             half = None;
@@ -273,9 +299,9 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
             reg,
             base: from,
             offset,
-         } if reg != from => {
-            if let Some(&at) = bias.get(&from) {
-               bias.insert(reg, at + offset);
+         } => {
+            if let Some(at) = bias.get(&from).and_then(|at| at.checked_add(offset)) {
+               bias.insert(reg, at);
             }
          },
          Op::Move { dst, src } => {
@@ -792,4 +818,16 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
       _ => return Err(format!("pressed_button comparisons: {ranked:x?}")),
    };
    u8::try_from(value).map(Some).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn windows_range_ignores_anchor_and_requires_both_axes() {
+      use super::windows_range;
+      assert_eq!(windows_range(&[(32, 8)], 16), Some(32));
+      assert_eq!(windows_range(&[(0, 8), (32, 4), (36, 4)], 16), Some(32));
+      assert_eq!(windows_range(&[(0, 8), (32, 4)], 16), None);
+      assert_eq!(windows_range(&[(0, 8)], 16), None);
+   }
 }

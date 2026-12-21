@@ -715,17 +715,19 @@ type PassFn = unsafe extern "C-unwind" fn(
 #[cfg(all(windows, target_arch = "x86_64"))]
 type PassFn = unsafe extern "C" fn();
 
+const PLACES: usize = phoenix_sigs::locate::element_slots(Isa::HOST);
+
 /// Win64 has four float registers, each standing for an argument's place.
 const FLOATS: usize = if cfg!(all(windows, target_arch = "x86_64")) { 4 } else { 8 };
 
 /// The registers of one call, so that a hook passes on whatever the function
 /// takes, and not only what the hook reads: the first eight integer
-/// arguments, or on Win64 the first eight places ([`win64`]), and the float
+/// arguments, or on Win64 the first nine places ([`win64`]), and the float
 /// registers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 struct Call {
-   x: [usize; 8],
+   x: [usize; PLACES],
    d: [f64; FLOATS],
 }
 
@@ -905,6 +907,7 @@ mod tests {
 
    #[test]
    fn a_recording_counts_each_path_most_often_first_up_to_its_limit_and_lights_one() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
       let clear = || super::SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
       clear();
       super::RECORDING.store(true, std::sync::atomic::Ordering::Release);
@@ -974,7 +977,7 @@ mod tests {
       }
       let hook = hook!("panics", panics);
       let call = Call {
-         x: [0; 8],
+         x: [0; super::PLACES],
          d: [0.0; super::FLOATS],
       };
       // SAFETY: the detour reads nothing.

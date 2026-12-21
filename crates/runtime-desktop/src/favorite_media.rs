@@ -61,25 +61,6 @@ type AccessoryFn =
    unsafe extern "C" fn(*mut u8, usize, *const u8, usize, u8, u8, u8, usize) -> *mut u8;
 type AnimatedFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u8) -> bool;
 type ExtensionFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool;
-type RenderFn = unsafe extern "C" fn(
-   usize,
-   usize,
-   *const u8,
-   f32,
-   f32,
-   f32,
-   usize,
-   u8,
-   u8,
-   u8,
-   u8,
-   u8,
-   u8,
-   usize,
-   usize,
-   u8,
-   usize,
-) -> usize;
 /// `(builder, clickable, captures)`, the captures holding the `MediaItem`
 /// second.
 type ClickFn = unsafe extern "C" fn(usize, u8, *const usize) -> usize;
@@ -109,7 +90,6 @@ static ORIGINAL: OnceLock<BuildFn> = OnceLock::new();
 static ACCESSORY: OnceLock<AccessoryFn> = OnceLock::new();
 static ANIMATED: OnceLock<AnimatedFn> = OnceLock::new();
 static EXTENSION: OnceLock<ExtensionFn> = OnceLock::new();
-static RENDER: OnceLock<RenderFn> = OnceLock::new();
 static CLICK: OnceLock<ClickFn> = OnceLock::new();
 static CLICK_POINTER: OnceLock<ClickPointerFn> = OnceLock::new();
 static VIDEO_RENDER: OnceLock<VideoRenderFn> = OnceLock::new();
@@ -163,17 +143,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = FOUND.set(found);
    // Installation runs before Discord starts its threads, and each locator
    // checks the ABI its detour below takes.
-   // SAFETY: the renderer reads exactly seventeen arguments, three of them
-   // floats, a byte flag in the thirteenth, and the MediaItem animation.
-   if let Some(orig) = unsafe {
-      crate::hook_sret(
+   // SAFETY: the locator verifies the final context slot, the playback byte
+   // and the media animation. Each detour forwards exactly that ABI.
+   unsafe {
+      if found.extended_render {
+         if let Some(orig) = crate::hook_sret(
+            image,
+            found.render,
+            render_extended as *const () as usize,
+            "favorite media render",
+         ) {
+            let _ = RENDER_EXTENDED.set(orig);
+         }
+      } else if let Some(orig) = crate::hook_sret(
          image,
          found.render,
          render as *const () as usize,
          "favorite media render",
-      )
-   } {
-      let _ = RENDER.set(orig);
+      ) {
+         let _ = RENDER.set(orig);
+      }
    }
    match found.click_flag {
       // SAFETY: the wrapper tied to the renderer's inverted playback flag
@@ -317,8 +306,9 @@ pub fn ready() -> bool {
    ORIGINAL.get().is_some()
       && (ANIMATED.get().is_some() || EXTENSION.get().is_some())
       && ACCESSORY.get().is_some()
-      && RENDER.get().is_some()
+      && (RENDER.get().is_some() || RENDER_EXTENDED.get().is_some())
       && (CLICK.get().is_some() || CLICK_POINTER.get().is_some())
+      && gpui::allocator().is_some()
 }
 
 pub fn enable(on: bool) {
@@ -384,6 +374,14 @@ impl<'a> Favorite<'a> {
    /// A `GifFavorite` whose Strings borrow these values, for the star
    /// selector, which only reads and copies them.
    fn borrowed(&self, layout: &GifLayout) -> Scratch<GIF_CAP> {
+      self.metadata(layout, <[u8]>::as_ptr)
+   }
+
+   fn metadata(
+      &self,
+      layout: &GifLayout,
+      mut data: impl FnMut(&[u8]) -> *const u8,
+   ) -> Scratch<GIF_CAP> {
       let mut out = Scratch::zeroed();
       let strings = [
          (Some(layout.url), &self.key),
@@ -392,7 +390,7 @@ impl<'a> Favorite<'a> {
       ];
       for (at, string) in strings {
          if let Some(at) = at {
-            out.put(at, [string.len(), string.as_ptr() as usize, string.len()]);
+            out.put(at, [string.len(), data(string) as usize, string.len()]);
          }
       }
       out.put(layout.width, self.width);
@@ -401,30 +399,17 @@ impl<'a> Favorite<'a> {
       out
    }
 
-   /// Writes these values over the absent `GifFavorite` at `at`, as Strings
-   /// Discord owns.
-   ///
-   /// # Safety
-   ///
-   /// `at` holds `layout.size` writable bytes owning nothing, and `clone` is
-   /// Discord's `String::from(&str)`.
-   unsafe fn write(&self, at: *mut u8, layout: &GifLayout, clone: StringFn) {
-      // SAFETY: the caller's guarantees; the constructor copies each slice.
-      unsafe {
-         at.write_bytes(0, layout.size);
-         clone(at.add(layout.url), self.key.as_ptr(), self.key.len());
-         clone(at.add(layout.src), self.src.as_ptr(), self.src.len());
-         if let Some(gif_src) = layout.gif_src {
-            clone(at.add(gif_src), self.src.as_ptr(), self.src.len());
+   /// Discord drops each String separately, even when `src` and `gif_src` are equal.
+   fn owned(&self, layout: &GifLayout, alloc: gpui::AllocOrOomFn) -> Scratch<GIF_CAP> {
+      self.metadata(layout, |bytes| {
+         // SAFETY: both URLs are nonempty. Discord's alloc_or_oom returns a fresh
+         // buffer for the requested alignment and size or aborts.
+         unsafe {
+            let dst = alloc(1, bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst
          }
-         at.add(layout.width)
-            .cast::<u32>()
-            .write_unaligned(self.width);
-         at.add(layout.height)
-            .cast::<u32>()
-            .write_unaligned(self.height);
-         at.add(layout.video).write(u8::from(self.video));
-      }
+      })
    }
 }
 
@@ -583,20 +568,18 @@ unsafe fn populate(vector: *mut u8, found: &FavoriteMedia) {
    let Some((items, len)) = (unsafe { raw_slice(vector, 1024) }) else {
       return;
    };
-   // SAFETY: the locator identified the host's String::from(&str) constructor.
-   // Its allocator must own strings later freed by Discord.
-   let clone: StringFn = unsafe { std::mem::transmute(found.string_from_slice) };
+   let Some(alloc) = gpui::allocator() else { return };
    for index in 0..len {
       // SAFETY: index is within the live Vec and the locator verified its
       // stride.
-      unsafe { populate_item(items.add(index * found.item_size), found, clone) };
+      unsafe { populate_item(items.add(index * found.item_size), found, alloc) };
    }
 }
 
 /// Gives a promoted still attachment the GIF metadata its star saves. Embeds
 /// are left alone: Discord treats an embed with GIF metadata as a GIF embed,
 /// which no longer opens the media viewer.
-unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: StringFn) {
+unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, alloc: gpui::AllocOrOomFn) {
    // SAFETY: the locator bounds all these fields within the live MediaItem, and
    // the favorite and animation start with their validated Option niches.
    let (favorite, promoted, width, height) = unsafe {
@@ -619,12 +602,11 @@ unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: StringFn) {
    let Some(url) = (unsafe { http_string(item.add(found.url)) }) else {
       return;
    };
+   let owned = Favorite::of_src(url, width, height, false).owned(&found.gif, alloc);
+   // SAFETY: the absent favorite owns nothing. The locator bounds its slot
+   // and the scratch buffer to the same decoded size.
+   unsafe { std::ptr::copy_nonoverlapping(owned.as_ptr(), favorite, found.gif.size) };
    promote(url);
-   // SAFETY: the optional metadata was absent, so it owns no strings to drop,
-   // and the parent MediaItem stays untouched until the writes finish.
-   unsafe {
-      Favorite::of_src(url, width, height, false).write(favorite, &found.gif, clone);
-   }
 }
 
 unsafe fn dimension(field: *const u8) -> Option<u32> {
@@ -711,50 +693,49 @@ extern "C" fn clickable_pointer(builder: usize, captures: *const usize) -> usize
    }
 }
 
-extern "C" fn render(
-   message: usize,
-   index: usize,
-   item: *const u8,
-   width: f32,
-   height: f32,
-   scale: f32,
-   a7: usize,
-   a8: u8,
-   a9: u8,
-   a10: u8,
-   a11: u8,
-   a12: u8,
-   play: u8,
-   a14: usize,
-   a15: usize,
-   a16: u8,
-   context: usize,
-) -> usize {
+// Win64 101989 adds a slot before the final context. Generate both typed
+// entry points so the shorter call never reads a nonexistent stack argument.
+macro_rules! media_renderer {
+   ($name:ident, $original:ident $(, $extra:ident: $ty:ty)?) => {
+      static $original: OnceLock<unsafe extern "C" fn(
+         usize, usize, *const u8, f32, f32, f32, usize, u8, u8, u8, u8, u8, u8,
+         usize, usize, u8, $($ty,)? usize,
+      ) -> usize> = OnceLock::new();
+
+      extern "C" fn $name(
+         message: usize, index: usize, item: *const u8, width: f32, height: f32, scale: f32,
+         a7: usize, a8: u8, a9: u8, a10: u8, a11: u8, a12: u8, play: u8, a14: usize,
+         a15: usize, a16: u8, $($extra: $ty,)? context: usize,
+      ) -> usize {
+         let media = Media { id: index, item, context: context as *const u8, width, height };
+         with_media(media, play, |play| {
+            // SAFETY: the matching trampoline takes this exact argument list.
+            unsafe {
+               $original.wait()(
+                  message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12,
+                  play, a14, a15, a16, $($extra,)? context,
+               )
+            }
+         })
+      }
+   };
+}
+
+media_renderer!(render, RENDER);
+media_renderer!(render_extended, RENDER_EXTENDED, a17: u8);
+
+fn with_media(media: Media, play: u8, render: impl FnOnce(u8) -> usize) -> usize {
    let play = if play == 0
-      && !item.is_null()
+      && !media.item.is_null()
       && ENABLED.load(Ordering::Acquire)
-      && FOUND.get().is_some_and(|found| promoted_image(item, found))
+      && FOUND.get().is_some_and(|found| promoted_image(media.item, found))
    {
       1
    } else {
       play
    };
-   let media = Media {
-      id: index,
-      item,
-      context: context as *const u8,
-      width,
-      height,
-   };
    let outer = RENDERING_MEDIA.replace(Some(media));
-   // SAFETY: forwards Discord's arguments, with playback requested only for a
-   // still image whose animation is its own URL.
-   let result = unsafe {
-      RENDER.wait()(
-         message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
-         a16, context,
-      )
-   };
+   let result = render(play);
    RENDERING_MEDIA.set(outer);
    result
 }
@@ -1132,8 +1113,46 @@ mod tests {
 
    use super::{
       Favorite,
+      RENDER,
+      RENDER_EXTENDED,
+      RENDERING_MEDIA,
+      render,
+      render_extended,
       still_image,
    };
+
+   #[test]
+   fn attachment_renderers_forward_their_own_context_and_restore_the_parent() {
+      extern "C" fn legacy(
+         _: usize, _: usize, _: *const u8, _: f32, _: f32, _: f32, _: usize, _: u8,
+         _: u8, _: u8, _: u8, _: u8, play: u8, _: usize, _: usize, _: u8, context: usize,
+      ) -> usize {
+         let current = RENDERING_MEDIA.get().map(|m| m.context as usize);
+         if current == Some(context) && play == 1 { context } else { 0 }
+      }
+      extern "C" fn extended(
+         _: usize, _: usize, _: *const u8, _: f32, _: f32, _: f32, _: usize, _: u8,
+         _: u8, _: u8, _: u8, _: u8, play: u8, _: usize, _: usize, _: u8, extra: u8,
+         context: usize,
+      ) -> usize {
+         let inner = render(
+            0, 1, std::ptr::null(), 1.0, 2.0, 3.0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 42,
+         );
+         let current = RENDERING_MEDIA.get().map(|m| m.context as usize);
+         if current == Some(context) && extra == 7 && play == 0 && inner == 42 {
+            context
+         } else {
+            0
+         }
+      }
+      assert!(RENDER.set(legacy).is_ok());
+      assert!(RENDER_EXTENDED.set(extended).is_ok());
+      let result = render_extended(
+         0, 1, std::ptr::null(), 1.0, 2.0, 3.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 99,
+      );
+      assert_eq!(result, 99);
+      assert!(RENDERING_MEDIA.get().is_none());
+   }
 
    #[test]
    fn only_still_image_paths_are_promoted() {
@@ -1163,6 +1182,41 @@ mod tests {
       );
       let external = b"https://images-ext-1.discordapp.net/external/x/a.png";
       assert_eq!(&*Favorite::of_src(external, 1, 1, false).key, external);
+   }
+
+   #[test]
+   fn owned_metadata_copies_each_string_into_its_own_allocation() {
+      use std::cell::RefCell;
+
+      thread_local! {
+         static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+      }
+      unsafe extern "C" fn alloc(_align: usize, size: usize) -> *mut u8 {
+         let mut bytes = vec![0; size];
+         let ptr = bytes.as_mut_ptr();
+         BUFFERS.with_borrow_mut(|buffers| buffers.push(bytes));
+         ptr
+      }
+
+      let layout = GifLayout {
+         url:     0,
+         src:     24,
+         gif_src: Some(48),
+         width:   72,
+         height:  76,
+         video:   80,
+         size:    88,
+      };
+      let url = b"https://example.com/a.png";
+      let owned = Favorite::of_src(url, 640, 480, false).owned(&layout, alloc);
+      BUFFERS.with_borrow_mut(|buffers| {
+         assert_eq!(buffers.len(), 3);
+         for (field, buffer) in [0, 24, 48].into_iter().zip(buffers.drain(..)) {
+            assert_eq!(buffer, url);
+            let ptr = buffer.as_ptr().addr().to_ne_bytes();
+            assert_eq!(owned.bytes()[field + 8..field + 16], ptr);
+         }
+      });
    }
 
    #[test]

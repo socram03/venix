@@ -1300,7 +1300,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          if ix.image.format == phoenix_hook::image::Format::Pe {
-            gpui::window_validation(ix).map(|offset| format!("+{offset:#x}"))
+            gpui::window_validation(ix).map(|redraw| format!("{redraw:x?}"))
          } else {
             Ok("not a Windows build".to_owned())
          }
@@ -3453,14 +3453,18 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    highest.map(|arg| arg + 1)
 }
 
-/// Whether a hook that passes eight arguments on, as the element rule hooks
-/// do, hands `func` all of its own: none read past the eighth integer one,
-/// which arm64 and System V pass on the stack, or the eighth of any kind on
-/// Win64, which gives every argument the next place. An x86 float on the
-/// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
+/// Integer slots forwarded by element hooks. Win64 numbers floats and
+/// integers together, including the ninth argument of newer `paint_svg`.
+#[cfg(desktop_locators)]
+#[must_use]
+pub const fn element_slots(isa: crate::index::Isa) -> usize {
+   if matches!(isa, crate::index::Isa::X86_64 { win64: true }) { 9 } else { 8 }
+}
+
+/// Check every stack read against the detour's capacity. On x86, SSE
+/// instructions can read float arguments that `stack_arity` leaves out.
 #[cfg(desktop_locators)]
 pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
-   const PASSED: usize = 8;
    let mut floats = None::<usize>;
    if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
       crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
@@ -3478,7 +3482,7 @@ pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
       });
    }
    match stack_arity(ix, func).max(floats) {
-      Some(arity) if arity > PASSED => {
+      Some(arity) if arity > element_slots(ix.isa) => {
          Err(format!(
             "{func:?} takes {arity} arguments, more than a hook passes on"
          ))
@@ -3649,6 +3653,21 @@ mod tests {
       BASE,
       arm64,
    };
+
+   #[test]
+   fn win64_element_hooks_forward_nine_slots_but_reject_a_tenth() {
+      use phoenix_hook::image::{Format, FunctionStarts};
+
+      use crate::index::{Index, Isa, test_image::image};
+
+      for (offset, fits) in [(0x48, true), (0x50, false)] {
+         // mov rax, [rsp + offset]; ret. The final byte names the only entry.
+         let mut code = image(Format::MachO, vec![0x48, 0x8B, 0x44, 0x24, offset, 0xC3, 1]);
+         code.function_starts = Some(FunctionStarts::new(BASE + 6, 1, BASE - 1));
+         let ix = Index::new(&code, Isa::X86_64 { win64: true });
+         assert_eq!(passes_on(&ix, &ix.func(BASE).unwrap()).is_ok(), fits);
+      }
+   }
 
    #[test]
    fn a_hook_refuses_a_pair_of_arguments_past_the_eighth() {

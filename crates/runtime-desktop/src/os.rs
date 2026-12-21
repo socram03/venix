@@ -2,6 +2,7 @@
 //! Every other file in this crate is the same on all three.
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::gpui::WindowRedraw;
 
 /// What this crate needs from the OS it runs on, picked at build time as
 /// [`Os`].
@@ -11,15 +12,15 @@ pub trait DesktopOs {
    fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>);
 
    /// Makes every visible GPUI window in this process render a frame soon,
-   /// from any thread. `validation_offset` is where GPUI's Windows window
-   /// state keeps the token a forced update has to carry, 0 when not found.
-   fn force_redraw(validation_offset: usize);
+   /// from any thread. Windows uses the message and matching token location
+   /// decoded from the same window procedure, or invalidates the window.
+   fn force_redraw(redraw: Option<WindowRedraw>);
 
    /// Asks every visible GPUI window for a frame, which presents its last
    /// scene again when it set `needs_present`, for animated native plugins.
    /// Where views can't be left alone, as on Windows, they re-render too.
    fn request_frames() {
-      Self::force_redraw(0);
+      Self::force_redraw(None);
    }
 
    /// From inside a window's present: asks for that window's next frame as
@@ -77,10 +78,8 @@ mod windows {
       x86,
    };
 
-   use super::DesktopOs;
+   use super::{DesktopOs, WindowRedraw};
 
-   /// GPUI's `WM_GPUI_FORCE_UPDATE_WINDOW`, `WM_USER + 5`.
-   const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = 0x0405;
    const GWLP_USERDATA: i32 = -21;
 
    #[link(name = "kernel32")]
@@ -134,8 +133,8 @@ mod windows {
 
       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
-      fn force_redraw(validation_offset: usize) {
-         let target = (std::process::id(), validation_offset);
+      fn force_redraw(redraw: Option<WindowRedraw>) {
+         let target = (std::process::id(), redraw);
          // SAFETY: `redraw_zed_window` reads `target` only during this call.
          unsafe { EnumWindows(redraw_zed_window, (&raw const target).addr().cast_signed()) };
       }
@@ -209,9 +208,9 @@ mod windows {
    /// this process's visible `Zed::Window`s, which redraws from any thread
    /// where `InvalidateRect` alone waits for the next input.
    unsafe extern "system" fn redraw_zed_window(hwnd: isize, lparam: isize) -> i32 {
-      // SAFETY: `lparam` is the `(pid, validation_offset)` `force_redraw`
+      // SAFETY: `lparam` is the `(pid, redraw)` `force_redraw`
       // passed.
-      let (want_pid, val_off) = unsafe { *(lparam as *const (u32, usize)) };
+      let (want_pid, redraw) = unsafe { *(lparam as *const (u32, Option<WindowRedraw>)) };
       let mut pid = 0u32;
       // SAFETY: Win32 window queries for this process's own visible
       // `Zed::Window`s, whose user data is GPUI's `Rc<WindowsWindowInner>`.
@@ -220,7 +219,7 @@ mod windows {
          if pid != want_pid || IsWindowVisible(hwnd) == 0 {
             return 1;
          }
-         if val_off != 0 {
+         if let Some(redraw) = redraw {
             let mut cls = [0u16; 32];
             let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 32).cast_unsigned() as usize;
             if cls
@@ -240,9 +239,9 @@ mod windows {
                   |at: usize| word(at).filter(|&value| value != 0 && value != usize::MAX);
                if let Some(rc) = pointer(user_data)
                   && pointer(rc).is_some()
-                  && let Some(validation) = rc.checked_add(val_off).and_then(word)
+                  && let Some(validation) = rc.checked_add(redraw.offset).and_then(word)
+                  && PostMessageW(hwnd, redraw.message, validation, 0) != 0
                {
-                  PostMessageW(hwnd, WM_GPUI_FORCE_UPDATE_WINDOW, validation, 0);
                   return 1;
                }
             }
@@ -781,7 +780,7 @@ mod linux {
          log::info!("desktop redraw: hooked Wayland frame @ {:#x}", found.frame);
       }
 
-      fn force_redraw(_validation_offset: usize) {
+      fn force_redraw(_redraw: Option<super::WindowRedraw>) {
          FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
          Self::request_frames();
       }
@@ -906,7 +905,7 @@ mod macos {
          }
       }
 
-      fn force_redraw(_validation_offset: usize) {
+      fn force_redraw(_redraw: Option<super::WindowRedraw>) {
          phoenix_ui_desktop::redraw_windows();
       }
 

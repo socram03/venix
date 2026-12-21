@@ -32,6 +32,7 @@ use crate::{
       kept,
       off_stack,
       one_decoded,
+      paint,
       passes_on,
       regs_of,
       seeded_steps,
@@ -677,11 +678,11 @@ fn id_stack(capacity: isize, inline: u64, length: u64) -> Option<IdStack> {
 /// What [`node_layout`] finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeLayout {
-   /// `TaffyLayoutEngine::request_layout(engine, &mut Style, children,
-   /// count)`, where every element hands the layout engine its finished
-   /// style. `rem_size` and `scale_factor` ride in the first two float
-   /// registers.
+   /// `request_layout(engine, [id,] &mut Style, rem, scale, children, count)`.
+   /// Win64 numbers the two floats together with the integer arguments.
    pub request: usize,
+   /// The engine receives a node ID before the style on newer Win64 builds.
+   pub has_id:  bool,
    pub style:   NodeStyle,
 }
 
@@ -704,28 +705,39 @@ pub struct NodeStyle {
 ///
 /// The request is the `taffy.rs` function that names the layout error it
 /// expects never to see and keeps the style and the children without boxing
-/// them. Its first call turns the `Style` into taffy's, and reads each field
-/// `node_style` finds where it has it, a set of edges or sizes by its first
-/// field or the address of it handed to a helper.
+/// them. Verify the fields from `node_style` against the conversion helper
+/// or the inline cache key, including each set of edges and sizes.
 pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    const HEAD: usize = 24;
-   let found = ix
+   let mut found = Vec::new();
+   let candidates = ix
       .literal(b"we should avoid taffy layout errors")
-      .and(&ix.source("src/taffy.rs"))
-      .filter(|func| {
-         [(1, 0), (2, 2), (3, 2)]
-            .into_iter()
-            .all(|(arg, floats)| kept(ix, func, ix.isa.int_arg(arg, floats), HEAD))
-            && !boxes_children(ix, func)
-      })
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   let request = one("TaffyLayoutEngine::request_layout", &found)?;
-   passes_on(ix, &ix.func(request)?)?;
-   let to_taffy = ix.func(request)?.call(0)?;
+      .and(&ix.source("src/taffy.rs"));
+   for func in candidates.iter() {
+      let has_id = matches!(ix.isa, crate::index::Isa::X86_64 { win64: true })
+         && crate::locate::stack_arity(ix, func) == Some(7);
+      let extra = usize::from(has_id);
+      if [(1, 0), (2, 2), (3, 2)]
+         .into_iter()
+         .all(|(arg, floats)| kept(ix, func, ix.isa.int_arg(arg + extra, floats), HEAD))
+         && !boxes_children(ix, func, ix.isa.int_arg(2 + extra, 2))
+      {
+         found.push((func.start, has_id));
+      }
+   }
+   let (request, has_id) = one("TaffyLayoutEngine::request_layout", &found)?;
+   let func = ix.func(request)?;
+   passes_on(ix, &func)?;
+   crate::locate::hookable(ix, request)?;
    let style = node_style(ix)?;
-   let read = reads(ix, &to_taffy);
+   // The ID-taking variant copies the Style fields directly into its cache
+   // key before converting them, including adjacent fields in SIMD loads.
+   let (reader, arg) = if has_id {
+      (func, ix.isa.arg(2))
+   } else {
+      (func.call(0)?, ix.isa.slot_arg(0))
+   };
+   let read = reads(ix, &reader, arg, has_id);
    let fields = [
       style.display,
       style.position,
@@ -739,22 +751,22 @@ pub fn node_layout(ix: &Index<'_>) -> Found<NodeLayout> {
    ];
    for field in fields {
       if !read.contains(&field) {
-         return Err(format!("{to_taffy:?} reads no Style field at {field:#x}"));
+         return Err(format!("{reader:?} reads no Style field at {field:#x}"));
       }
    }
    Ok(NodeLayout {
       request,
+      has_id,
       style,
    })
 }
 
-/// Whether `func` stores its children, argument 2, anywhere but its own
+/// Whether `func` stores its children, argument `arg`, anywhere but its own
 /// stack: a measured layout of the request's shape boxes its closure there,
 /// and the request only hands the children on. Win64 passes them on the
 /// stack, so they are followed from where they are loaded, a whole word as
 /// the request takes them; a load of less is of a closure's field.
-fn boxes_children(ix: &Index<'_>, func: &Func<'_>) -> bool {
-   let arg = ix.isa.int_arg(2, 2);
+fn boxes_children(ix: &Index<'_>, func: &Func<'_>, arg: usize) -> bool {
    let steps = func.steps();
    let regs = regs_of(ix, &steps);
    let load = steps.iter().zip(&regs).enumerate().find_map(|(at, (step, regs))| {
@@ -879,10 +891,9 @@ fn refine_copies(ix: &Index<'_>, steps: Vec<Step>) -> Vec<(usize, usize, u8)> {
    copies
 }
 
-/// The offsets a function returning through a slot loads through its first
-/// argument, or a register holding it, or takes the address of.
-fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
-   let Some(arg) = ix.isa.slot_arg(0) else {
+/// Offsets read through the style pointer, including fields copied together.
+fn reads(ix: &Index<'_>, func: &Func<'_>, arg: Option<Reg>, inline: bool) -> Vec<usize> {
+   let Some(arg) = arg else {
       return Vec::new();
    };
    let mut offsets = Vec::new();
@@ -894,6 +905,14 @@ fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
          Op::LoadPair { base, offset, size, .. } if holds(base) => {
             offsets.extend(usize::try_from(offset));
             offsets.extend(usize::try_from(offset).map(|at| at + usize::from(size)));
+         },
+         _ if inline => {
+            if let Some(paint::Float::Load(load)) = paint::float(ix, step)
+               && holds(load.base)
+               && let Ok(at) = usize::try_from(load.offset)
+            {
+               offsets.extend(at..at + load.size);
+            }
          },
          _ => {},
       }

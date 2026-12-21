@@ -758,48 +758,41 @@ const fn pick_addr(op: Op) -> Option<usize> {
    }
 }
 
-/// The field GPUI's `Zed::Window` `WndProc` checks `wParam` against, as
-/// `wParam == *(rc + disp32)`. Only Windows builds have the window procedure.
-///
-/// Its messages from `WM_USER+1`, `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) among
-/// them, share one check: `msg - 0x401`, bounded, picked out of a bit mask by
-/// `bt`, then `cmp wparam, [rc + disp32]`.
-pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Instruction,
-      Mnemonic,
-      OpKind,
-      Register,
-   };
+/// `WndProc` checks the token at `offset` in the window `Rc` before dispatching
+/// the forced redraw `message`. The two vary together across Windows builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowRedraw {
+   pub offset:  usize,
+   pub message: u32,
+}
+
+/// Locate the forced redraw in the `Zed::Window` procedure. A bitmask
+/// selects the messages starting at `WM_USER+1` that share a token check.
+pub fn window_validation(ix: &Index<'_>) -> Found<WindowRedraw> {
+   use iced_x86::Mnemonic;
 
    const BIAS: isize = -0x401;
    const FORCE_UPDATE: u64 = 0x405 - 0x401;
    // The `bt` and the compare follow the bias within this many steps.
-   const REACH: usize = 8;
+   const REACH: usize = 14;
    if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
-      return window_validation_arm64(ix);
+      return window_validation_arm64(ix).map(|offset| {
+         WindowRedraw {
+            offset,
+            message: 0x405,
+         }
+      });
    }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
    }
-   let decode = |at: usize| -> Option<Instruction> {
-      let code = ix.image.read(at, 15)?;
-      let insn = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).decode();
-      (!insn.is_invalid()).then_some(insn)
-   };
-   let gpr = |reg: Register| {
-      let full = reg.full_register();
-      full.is_gpr64().then(|| full.number())
-   };
    let steps = window_proc(ix)?.steps();
    let mut found = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       let Op::Offset {
          reg: index,
          offset: BIAS,
-         ..
+         base: msg,
       } = step.op
       else {
          continue;
@@ -811,7 +804,7 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
       else {
          continue;
       };
-      let Some(bt_insn) = decode(near[bt].at) else {
+      let Some(bt_insn) = x86_insn(ix, &near[bt]) else {
          continue;
       };
       let bound = near[..bt].iter().find_map(|step| {
@@ -823,9 +816,7 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
       // `bt mask, index`, the mask's register loaded last before it.
       let mask = near[..bt].iter().rev().find_map(|step| {
          match step.op {
-            Op::Imm { reg, value } if gpr(bt_insn.op0_register()) == Some(usize::from(reg)) => {
-               Some(value)
-            },
+            Op::Imm { reg, value } if gpr(bt_insn.op0_register()) == Some(reg) => Some(value),
             _ => None,
          }
       });
@@ -833,11 +824,16 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          continue;
       };
       // Every bit of the mask is a message the bound lets through.
-      if gpr(bt_insn.op1_register()) != Some(usize::from(index))
+      if gpr(bt_insn.op1_register()) != Some(index)
          || !(FORCE_UPDATE..64).contains(&bound)
-         || mask >> FORCE_UPDATE & 1 == 0
          || mask >> bound > 1
       {
+         continue;
+      }
+      if mask >> FORCE_UPDATE & 1 == 0 {
+         if let Some(redraw) = dispatched_redraw(ix, &steps, &near[bt + 1..], msg, mask, bound) {
+            found.push(redraw);
+         }
          continue;
       }
       // The first instruction past the `bt` and its branch, and past the
@@ -848,29 +844,161 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
             !matches!(step.op, Op::Branch(_))
                && !matches!(step.op, Op::Load { base, .. } if base == 4 || base == 5)
          })
-         .and_then(|step| decode(step.at))
+         .and_then(|step| token_field(ix, step, None))
       else {
          continue;
       };
-      let base = check.memory_base();
-      if check.mnemonic() == Mnemonic::Cmp
-         && check.op_count() == 2
-         && check.op0_kind() == OpKind::Register
-         && gpr(check.op0_register()).is_some()
-         && check.op1_kind() == OpKind::Memory
-         && check.memory_size().size() == 8
-         && check.memory_index() == Register::None
-         && gpr(base).is_some()
-         && !matches!(base, Register::RSP | Register::RBP)
-      {
-         found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
-      }
+      found.push(WindowRedraw {
+         offset:  check,
+         message: 0x405,
+      });
    }
-   validation_offset(&found)
+   let redraw = crate::one("GPUI window validation check", &found)?;
+   validation_offset(redraw.offset)?;
+   Ok(redraw)
 }
 
-fn validation_offset(found: &[usize]) -> Found<usize> {
-   let offset = crate::one("GPUI window validation check", found)?;
+/// On newer Win64 the window procedure passes the `Rc` payload, `HWND`, message
+/// and `wParam` to a dispatcher. It checks `wParam` before its jump table. The
+/// forced redraw case calls the same frame routine as `WndProc` with
+/// `force=true`.
+fn dispatched_redraw(
+   ix: &Index<'_>,
+   window: &[Step],
+   after_bt: &[Step],
+   msg: Reg,
+   mask: u64,
+   bound: u64,
+) -> Option<WindowRedraw> {
+   let this = ix.isa.arg(0)?;
+   let message = ix.isa.arg(2)?;
+   let wparam = ix.isa.arg(3)?;
+   let [branch, adjust, _, _, pass, token, call, ..] = after_bt else {
+      return None;
+   };
+   let Op::Offset { reg, base, offset } = adjust.op else {
+      return None;
+   };
+   let Op::Call(dispatch) = call.op else {
+      return None;
+   };
+   if !matches!(branch.op, Op::Branch(_))
+      || reg != this
+      || base != this
+      || offset != isize::try_from(2 * size_of::<usize>()).ok()?
+      || !matches!(pass.op, Op::Move { dst, src } if dst == message && src == msg)
+      || !matches!(token.op, Op::Move { dst, .. } if dst == wparam)
+   {
+      return None;
+   }
+   let body = ix.func(dispatch).ok()?;
+   let steps = body.steps();
+   let (at, index) = steps.iter().enumerate().take(24).find_map(|(at, step)| {
+      match step.op {
+         Op::Offset {
+            reg,
+            base,
+            offset: -0x401,
+         } if base == message => Some((at, reg)),
+         _ => None,
+      }
+   })?;
+   let [cmp, reject, save] = steps.get(at.checked_sub(3)?..at)? else {
+      return None;
+   };
+   let [limit, guard, _, _, table, load, ..] = steps.get(at + 1..)? else {
+      return None;
+   };
+   let Op::Addr {
+      reg: table_reg,
+      target,
+   } = table.op
+   else {
+      return None;
+   };
+   let Op::Store {
+      base: frame,
+      offset: spill,
+      size: 8,
+      value: Value::Reg(saved),
+   } = save.op
+   else {
+      return None;
+   };
+   if !matches!(reject.native, Native::X86(iced_x86::Mnemonic::Jne))
+      || saved != this
+      || !matches!(limit.op, Op::Cmp { reg, value } if reg == index && value == bound)
+      || !matches!(guard.native, Native::X86(iced_x86::Mnemonic::Ja))
+      || !matches!(load.op, Op::LoadIndexed {base, index: i, scale: 4, offset: 0, size: 4, ..}
+         if base == table_reg && i == index)
+   {
+      return None;
+   }
+   let offset =
+      usize::try_from(offset)
+         .ok()?
+         .checked_add(token_field(ix, cmp, Some((this, wparam)))?)?;
+   let force = Op::Imm {
+      reg:   message,
+      value: 1,
+   };
+   let message = forced_message(mask, |bit| {
+      let entry = target.checked_add(usize::try_from(bit).ok()? * 4)?;
+      let delta = ix.image.read_u32(entry)?.cast_signed();
+      let addr = target.checked_add_signed(isize::try_from(delta).ok()?)?;
+      let start = steps.binary_search_by_key(&addr, |s| s.at).ok()?;
+      let [state, hwnd, flag, update, ..] = steps.get(start..)? else {
+         return None;
+      };
+      Some(
+         matches!(state.op, Op::Load { reg, base, offset, size: 8 }
+            if reg == this && base == frame && offset == spill)
+            && matches!(hwnd.op, Op::Move { dst, .. } if Some(dst) == ix.isa.arg(1))
+            && flag.op == force
+            && matches!(update.op, Op::Call(_))
+            && window.windows(2).any(|w| w[0].op == force && w[1].op == update.op),
+      )
+   })?;
+   Some(WindowRedraw { offset, message })
+}
+
+/// Every enabled case must be readable and exactly one must force a frame.
+fn forced_message(mut mask: u64, is_forced: impl Fn(u32) -> Option<bool>) -> Option<u32> {
+   let mut found = None;
+   while mask != 0 {
+      let bit = mask.trailing_zeros();
+      if is_forced(bit)? && found.replace(0x401 + bit).is_some() {
+         return None;
+      }
+      mask &= mask - 1;
+   }
+   found
+}
+
+fn token_field(ix: &Index<'_>, step: &Step, expected: Option<(Reg, Reg)>) -> Option<usize> {
+   use iced_x86::{
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+
+   let cmp = x86_insn(ix, step)?;
+   let base = cmp.memory_base();
+   let pair = (gpr(base)?, gpr(cmp.op0_register())?);
+   if cmp.mnemonic() != Mnemonic::Cmp
+      || cmp.op0_kind() != OpKind::Register
+      || cmp.op1_kind() != OpKind::Memory
+      || cmp.memory_size().size() != 8
+      || cmp.memory_index() != Register::None
+      || matches!(base, Register::RSP | Register::RBP)
+      || expected.is_some_and(|regs| regs != pair)
+   {
+      return None;
+   }
+   usize::try_from(cmp.memory_displacement64()).ok()
+}
+
+fn validation_offset(offset: usize) -> Found<usize> {
    if !(0x400..=0x4000).contains(&offset) {
       return Err(format!(
          "GPUI window validation offset out of range ({offset:#x})"
@@ -938,7 +1066,7 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
          found.push(usize::try_from(offset).unwrap_or(usize::MAX));
       }
    }
-   validation_offset(&found)
+   validation_offset(crate::one("GPUI window validation check", &found)?)
 }
 
 /// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
@@ -2407,4 +2535,17 @@ fn passes_first(ix: &Index<'_>, func: &Func<'_>, callee: usize, arg: Reg) -> boo
       matched |= step.op == Op::Call(callee) && holds(arg);
    });
    matched
+}
+
+#[cfg(test)]
+mod redraw_tests {
+   use super::forced_message;
+
+   #[test]
+   fn requires_a_single_forced_frame_among_readable_cases() {
+      assert_eq!(forced_message(0b1001, |bit| Some(bit == 3)), Some(0x404));
+      assert_eq!(forced_message(0b1001, |bit| Some(bit == 1)), None);
+      assert_eq!(forced_message(0b1001, |_| Some(true)), None);
+      assert_eq!(forced_message(0b1001, |bit| (bit == 0).then_some(true)), None);
+   }
 }

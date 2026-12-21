@@ -563,6 +563,26 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
       .partition(|func| allocations(ix, func) == ALLOCATIONS);
+   // Win64 101989 puts a second boxed listener on the selection. Both
+   // listeners borrow the same state and the handle still returns three Rcs.
+   if own.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      let out = arg(ix, 0)?;
+      let boxed = rest
+         .iter()
+         .copied()
+         .filter(|f| {
+            allocations(ix, f) == ALLOCATIONS + 1
+               && write_extent(ix, f, out) == 24
+               && super::stack_arity(ix, f).is_none()
+               && two_listeners(&f.steps())
+         })
+         .collect::<Vec<_>>();
+      if !boxed.is_empty() {
+         let new = crate::one("selection handle with two listeners", &boxed)?;
+         Abi::sret(&[]).check(ix, "selection handle", new.start)?;
+         return Ok(new);
+      }
+   }
    let found = if own.is_empty() {
       rest
          .into_iter()
@@ -572,6 +592,30 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       own
    };
    crate::one("selection handle constructor", &found)
+}
+
+fn two_listeners(steps: &[Step]) -> bool {
+   let mut borrows = steps.windows(3).filter_map(|w| {
+      let Op::CmpMem {
+         base,
+         offset,
+         size: 8,
+         value: 0,
+      } = w[0].op
+      else {
+         return None;
+      };
+      (matches!(w[1].native, Native::X86(Mnemonic::Jne))
+         && w[2].op
+            == (Op::Store {
+               base,
+               offset,
+               size: 8,
+               value: Value::Imm(u64::MAX),
+            }))
+      .then_some((base, offset))
+   });
+   matches!((borrows.next(), borrows.next(), borrows.next()), (Some(a), Some(b), None) if a == b)
 }
 
 /// How many times `func` calls one allocator with an immediate size and
