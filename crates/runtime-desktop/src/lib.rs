@@ -1547,7 +1547,7 @@ impl Platform for Desktop {
             )),
          );
       }
-      std::thread::spawn(discord_version::check);
+      std::thread::spawn(move || discord_version::check(&state.home));
       match phoenix_ui_desktop::claim_links() {
          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
          Err(err) => log::info!("discord links stay with Discord: {err}"),

@@ -539,7 +539,7 @@ pub fn on_prerelease() -> bool {
 
 /// Checks the installed Discord against prerelease's pin at startup, and
 /// asks or warns once per pin. Offline, it only logs. Blocks on the network.
-pub fn check_on_start() {
+pub fn check_on_start(home: &std::path::Path) {
    let pins = match discord_pins::fetch_for(Channel::Prerelease) {
       Ok(pins) => pins,
       Err(err) => {
@@ -571,6 +571,9 @@ pub fn check_on_start() {
          }
       },
       Startup::Untested { installed, pin } => {
+         if crate::discord_version::dismissed(home, &installed, &pin) {
+            return;
+         }
          log::warn!("prerelease discord check: running {installed}, tested with {pin}");
          if discord_pins::once_per_pin(WARNED, &pin) {
             show(untested_notice(&installed, &pin));

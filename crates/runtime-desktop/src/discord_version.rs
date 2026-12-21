@@ -5,6 +5,7 @@
 
 use std::{
    cmp::Ordering,
+   path::Path,
    time::Duration,
 };
 
@@ -25,12 +26,12 @@ const WARNING: u32 = 0xFFF0_B232;
 /// Compares the running Discord with the tested builds and shows a notice
 /// when it is none of them. Blocks on the network, so it runs off Discord's
 /// threads.
-pub fn check() {
+pub fn check(home: &Path) {
    #[cfg(target_os = "linux")]
    record_appimage();
    // Prerelease asks for its own pin, whatever stable offered before.
    if crate::channel_gate::on_prerelease() {
-      crate::channel_gate::check_on_start();
+      crate::channel_gate::check_on_start(home);
       return;
    }
    #[cfg(any(windows, target_os = "linux"))]
@@ -54,6 +55,9 @@ pub fn check() {
    let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
       return;
    };
+   if dismissed(home, &installed, &supported) {
+      return;
+   }
    // Sunbird can put the tested build in place of this one, older or newer.
    #[cfg(any(windows, target_os = "linux"))]
    let installable = pins.pin.filter(|_| crate::discord_update::can_download());
@@ -65,11 +69,8 @@ pub fn check() {
       && discord_pins::fetch_for(Channel::Prerelease).is_ok_and(|pins| pins.is_tested(&installed));
    let (title, advice) = wording(order, prerelease, installable.is_some(), &supported);
    log::warn!("discord version: running {installed}, supported {supported}");
-   if dismissed(&supported) {
-      return;
-   }
    let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
-   let actions = actions(prerelease, installable.as_ref(), supported);
+   let actions = actions(prerelease, installable.as_ref(), home, installed);
    // Stays until closed, and comes back each start until it is dismissed.
    let notice = Notice {
       source: "Sunbird".to_owned(),
@@ -148,7 +149,8 @@ fn wording(
 fn actions(
    prerelease: bool,
    installable: Option<&discord_pins::Pin>,
-   supported: String,
+   home: &Path,
+   installed: String,
 ) -> Vec<NoticeAction> {
    let mut actions = Vec::new();
    if prerelease {
@@ -165,27 +167,46 @@ fn actions(
    }
    #[cfg(not(any(windows, target_os = "linux")))]
    let _ = installable;
+   let path = home.join(DISMISSED);
    actions.push(NoticeAction::new("Don't show again", false, move || {
-      dismiss(&supported);
+      if let Err(err) = dismiss(&path, &installed) {
+         log::warn!("discord version: cannot save {DISMISSED}: {err}");
+         phoenix_ui_desktop::toast("Couldn't save your choice. This warning may appear again.");
+      }
    }));
    actions
 }
 
-/// In Sunbird's home, the tested build whose banner was dismissed for good.
+/// The installed Discord build whose warning the user dismissed.
 const DISMISSED: &str = "discord-build-notice.dismissed";
 
-fn dismissed(supported: &str) -> bool {
-   phoenix_runtime::state().is_some_and(|state| {
-      std::fs::read_to_string(state.home.join(DISMISSED)).is_ok_and(|text| text.trim() == supported)
-   })
+fn dismiss(path: &Path, installed: &str) -> std::io::Result<()> {
+   phoenix_runtime::atomic_file::replace(path, format!("installed={installed}").as_bytes())
 }
 
-fn dismiss(supported: &str) {
-   if let Some(state) = phoenix_runtime::state()
-      && let Err(err) = std::fs::write(state.home.join(DISMISSED), supported)
-   {
-      log::info!("discord version: {DISMISSED}: {err}");
+/// Stable used to store the pin alone. Only a matching pin tells us that
+/// the old choice still applies. Keep it across subsequent pin changes.
+pub fn dismissed(home: &Path, installed: &str, supported: &str) -> bool {
+   let path = home.join(DISMISSED);
+   let saved = match std::fs::read_to_string(&path) {
+      Ok(text) => text,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+      Err(err) => {
+         log::warn!("discord version: cannot read {DISMISSED}, skipping this warning: {err}");
+         return true;
+      },
+   };
+   let saved = saved.trim();
+   if let Some(build) = saved.strip_prefix("installed=") {
+      return build == installed;
    }
+   if saved != supported {
+      return false;
+   }
+   if let Err(err) = dismiss(&path, installed) {
+      log::warn!("discord version: cannot migrate {DISMISSED}: {err}");
+   }
+   true
 }
 
 /// Stages `pin` in the launcher's `manual` slot, which installs it on the
@@ -312,6 +333,37 @@ pub fn installed() -> Option<String> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn dismissal_follows_discord_across_restarts_and_pin_changes() {
+      let home = std::env::temp_dir().join(format!("sunbird-version-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&home);
+      std::fs::create_dir(&home).unwrap();
+      let path = home.join(DISMISSED);
+      let installed = "2.0.101989";
+      let pin = "2.0.101321";
+      let next_pin = "2.0.101500";
+      assert!(!dismissed(&home, installed, pin));
+      let buttons = actions(false, None, &home, installed.to_owned());
+      let button = buttons
+         .iter()
+         .find(|b| b.label == "Don't show again")
+         .unwrap();
+      (button.run)();
+      assert!(dismissed(&home, installed, pin));
+      assert!(dismissed(&home, installed, next_pin));
+      assert!(!dismissed(&home, "2.0.102000", pin));
+
+      std::fs::write(&path, pin).unwrap();
+      assert!(!dismissed(&home, installed, next_pin));
+      assert!(dismissed(&home, installed, pin));
+      assert!(dismissed(&home, installed, next_pin));
+
+      std::fs::remove_file(&path).unwrap();
+      std::fs::create_dir(&path).unwrap();
+      assert!(dismissed(&home, installed, pin));
+      std::fs::remove_dir_all(&home).unwrap();
+   }
 
    #[test]
    fn orders_versions() {
