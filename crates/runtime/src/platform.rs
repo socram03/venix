@@ -953,6 +953,12 @@ pub trait Platform: Sync {
       FrontAccount::Untracked
    }
 
+   /// A history response has no source store. Multi-account hosts must prove
+   /// the foreground account is the only one before routing a preview.
+   fn only_account(&self, _user: u64) -> bool {
+      cfg!(any(target_os = "android", target_os = "ios"))
+   }
+
    /// The OS and CPU plugins are matched against, as `std::env::consts`
    /// names them.
    fn host(&self) -> (&'static str, &'static str) {

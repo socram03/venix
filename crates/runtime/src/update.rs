@@ -1100,7 +1100,11 @@ pub fn apply() {
                Ok(Outcome::Declined(_)) => declined.push(name.clone()),
                Err(err) => {
                   log::error!("ota update {name} failed: {err}");
-                  failed.push(format!("{name}: {err}"));
+                  let detail = err
+                     .strip_prefix(name)
+                     .and_then(|s| s.strip_prefix(": "))
+                     .unwrap_or(&err);
+                  failed.push(format!("{name}: {detail}"));
                },
             }
          }

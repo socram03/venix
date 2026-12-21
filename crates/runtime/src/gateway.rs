@@ -130,9 +130,8 @@ static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
 static NEXT_QUEUED_ID: AtomicU64 = AtomicU64::new(1);
 /// How long a queued event waits for each signed-in account's store. Desktop
-/// keeps one store and one gateway per account, and nothing here tells which
-/// account an event was meant for, so every store that handles an event in
-/// that time gets it once, and stores without its channel or message ignore it.
+/// keeps one store and one gateway per account. Unscoped events go to every
+/// store, while scoped events go only to their source.
 const QUEUE_TTL: Duration = Duration::from_secs(60);
 /// How long a platform may deliver an injected frame for a queued event: short
 /// so a frame queued while no socket is open cannot land on the next one's
@@ -141,7 +140,39 @@ const QUEUE_TTL: Duration = Duration::from_secs(60);
 const DELIVER_WINDOW: Duration = Duration::from_secs(10);
 const _: () = assert!(QUEUE_TTL.as_secs() > DELIVER_WINDOW.as_secs() + 30);
 
+/// Store addresses never cross the plugin boundary. Desktop keeps its clients
+/// alive, so an index stays valid for the lifetime of the process.
+static STORES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(crate) fn handling_store() -> Option<usize> {
+   Some(HANDLING.get()?.store.addr())
+}
+
+pub(crate) fn store_id(store: usize) -> u64 {
+   let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(at) = stores.iter().position(|&known| known == store) {
+      return at as u64;
+   }
+   stores.push(store);
+   (stores.len() - 1) as u64
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Destination {
+   pub front: u64,
+   pub store: Option<u64>,
+}
+
+impl Destination {
+   pub fn active(self) -> bool {
+      crate::account::current_user() == Some(self.front)
+         && (self.store.is_some()
+            || crate::platform().is_some_and(|platform| platform.only_account(self.front)))
+   }
+}
+
 struct Queued {
+   target:   Option<Destination>,
    id:       u64,
    event:    EventId,
    data:     String,
@@ -574,15 +605,22 @@ pub fn listened(event: EventId) -> bool {
 /// Runs `data` through Phoenix's own handler for `event`, once in each
 /// signed-in account's store, right away where the platform can inject it.
 pub fn enqueue(event: EventId, data: String) {
+   enqueue_for(event, data, None);
+}
+
+pub(crate) fn enqueue_for(event: EventId, data: String, target: Option<Destination>) {
    let id = NEXT_QUEUED_ID.fetch_add(1, Ordering::Relaxed);
    let delivery = GATEWAY
       .get()
       .map(|gateway| gateway.registry.entry(event).name.as_str())
       .zip(crate::platform())
-      .zip(mark(id, &data));
+      // Every socket gets the wake-up. Keep scoped content inside the queue
+      // until the reducer tells us which store received it.
+      .zip(mark(id, if target.is_some() { "{}" } else { &data }));
    let at = Instant::now();
    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
    queue.push(Queued {
+      target,
       id,
       event,
       data,
@@ -598,12 +636,19 @@ pub fn enqueue(event: EventId, data: String) {
    }
 }
 
+/// A queued preview must not survive a switch away and back on an idle gateway.
+pub(crate) fn account_switched(user: u64) {
+   let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+   queue.retain(|entry| entry.target.is_none_or(|target| target.front == user));
+   QUEUED.store(!queue.is_empty(), Ordering::Release);
+}
+
 /// How an event arriving at [`run_detour`] relates to [`QUEUE`] for this store.
 #[derive(Debug, PartialEq, Eq)]
 enum Arrival {
    /// The injected frame of a queued event that has not run on this store
    /// yet, with the payload it was queued with.
-   Queued(String),
+   Queued(String, bool),
    /// An injected frame whose event already ran on this store, ahead of an
    /// earlier event, or whose entry expired.
    Spent,
@@ -617,7 +662,37 @@ fn drain_queue(
    store: usize,
    now: Instant,
 ) -> (Arrival, Vec<(EventId, String)>) {
-   queue.retain(|queued| now.saturating_duration_since(queued.at) < QUEUE_TTL);
+   // Unscoped events don't need an account lookup. A page of delayed updates
+   // shares one reading of Discord's foreground account.
+   let front = std::cell::LazyCell::new(crate::account::current_user);
+   let only = std::cell::LazyCell::new(|| {
+      front
+         .is_some_and(|user| crate::platform().is_some_and(|platform| platform.only_account(user)))
+   });
+   drain_for(queue, incoming, store, now, |target| {
+      *front == Some(target.front) && (target.store.is_some() || *only)
+   })
+}
+
+fn drain_for(
+   queue: &mut Vec<Queued>,
+   incoming: Option<(EventId, &str)>,
+   store: usize,
+   now: Instant,
+   active: impl Fn(Destination) -> bool,
+) -> (Arrival, Vec<(EventId, String)>) {
+   queue.retain(|queued| {
+      now.saturating_duration_since(queued.at) < QUEUE_TTL
+         && queued
+            .target
+            .is_none_or(|target| queued.done.is_empty() && active(target))
+   });
+   let source = std::cell::LazyCell::new(|| store_id(store));
+   let accepts = |queued: &Queued| {
+      queued
+         .target
+         .is_none_or(|target| target.store.is_none_or(|id| id == *source))
+   };
 
    let (arrival, flush_len) = match incoming.and_then(|(event, data)| Some((event, marked(data)?)))
    {
@@ -630,6 +705,9 @@ fn drain_queue(
          else {
             return (Arrival::Spent, Vec::new());
          };
+         if !accepts(queued) {
+            return (Arrival::Spent, Vec::new());
+         }
          let spent = queued.mirrored.contains(&store) || queued.done.contains(&store);
          queued.mirrored.push(store);
          if spent {
@@ -638,13 +716,16 @@ fn drain_queue(
          queued.done.push(store);
          // Only flush entries enqueued ahead of a matched frame so later queued
          // events keep FIFO order and run on their own injected frames.
-         (Arrival::Queued(queued.data.clone()), index)
+         (
+            Arrival::Queued(queued.data.clone(), queued.target.is_some()),
+            index,
+         )
       },
    };
 
    let due = queue[..flush_len]
       .iter_mut()
-      .filter(|queued| !queued.done.contains(&store))
+      .filter(|queued| accepts(queued) && !queued.done.contains(&store))
       .map(|queued| {
          queued.done.push(store);
          (queued.event, queued.data.clone())
@@ -885,17 +966,21 @@ unsafe fn run_detour(
    let original = fallback.unwrap_or_else(|| gateway.original(id));
    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
+   let replace = |json: &str, notify: bool| {
+      if notify {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         record_rewrite(name, event, ObserverAction::Replace(json.into()));
+      }
+      call(&GatewayEvent {
+         data: RawStr {
+            ptr: json.as_ptr(),
+            len: json.len(),
+         },
+         ..*event
+      })
+   };
    match arrival {
-      Arrival::Queued(json) => {
-         let queued = GatewayEvent {
-            data: RawStr {
-               ptr: json.as_ptr(),
-               len: json.len(),
-            },
-            ..*event
-         };
-         return call(&queued);
-      },
+      Arrival::Queued(json, scoped) => return replace(&json, scoped),
       Arrival::Spent => {
          #[cfg(not(any(target_os = "android", target_os = "ios")))]
          record_rewrite(name, event, ObserverAction::Drop);
@@ -932,18 +1017,7 @@ unsafe fn run_detour(
          return HandlerResult::ok(gateway.ok);
       },
       Before::Keep => (call(event), data),
-      Before::Replace(json) => {
-         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-         record_rewrite(name, event, ObserverAction::Replace(json.as_str().into()));
-         let replaced = GatewayEvent {
-            data: RawStr {
-               ptr: json.as_ptr(),
-               len: json.len(),
-            },
-            ..*event
-         };
-         (call(&replaced), json.as_str())
-      },
+      Before::Replace(json) => (replace(json, true), json.as_str()),
    };
    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
       remember_original(original_data, json);
@@ -1041,6 +1115,7 @@ mod tests {
 
    fn queued(id: u64, event: EventId, data: &str, at: Instant) -> Queued {
       Queued {
+         target: None,
          id,
          event,
          data: data.to_owned(),
@@ -1086,7 +1161,7 @@ mod tests {
       ];
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
-      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
+      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned(), false));
       assert_eq!(due, vec![(create, r#"{"id":"1"}"#.to_owned())]);
 
       let (arrival, due) = drain_queue(&mut queue, Some((delete, &frame)), 10, now);
@@ -1094,7 +1169,39 @@ mod tests {
       assert_eq!(due, Vec::new());
 
       let (arrival, _) = drain_queue(&mut queue, Some((delete, &frame)), 20, now);
-      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned()));
+      assert_eq!(arrival, Arrival::Queued(r#"{"id":"2"}"#.to_owned(), false));
+   }
+
+   #[test]
+   fn scoped_frames_and_ordinary_flushes_only_reach_the_source_store() {
+      let (event, _) = event_ids();
+      let now = Instant::now();
+      let frame = mark(1, "{}").unwrap();
+      let incoming = Some((event, frame.as_str()));
+      let mut entry = queued(1, event, "preview", now);
+      entry.target = Some(Destination {
+         front: 7,
+         store: Some(store_id(10)),
+      });
+      let mut queue = vec![entry];
+
+      let active = |target: Destination| target.front == 7;
+      assert_eq!(
+         drain_for(&mut queue, incoming, 20, now, active),
+         (Arrival::Spent, vec![])
+      );
+      assert_eq!(
+         drain_for(&mut queue, None, 20, now, active),
+         (Arrival::Other, vec![])
+      );
+      assert_eq!(
+         drain_for(&mut queue, incoming, 10, now, active),
+         (Arrival::Queued("preview".to_owned(), true), vec![])
+      );
+      assert_eq!(
+         drain_for(&mut queue, None, 10, now, active),
+         (Arrival::Other, vec![])
+      );
    }
 
    #[test]

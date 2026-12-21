@@ -66,6 +66,7 @@ use crate::{
       RequestAction,
    },
    gateway::{
+      Destination,
       Owner,
       SendAction,
       SendHandler,
@@ -697,15 +698,38 @@ impl rewrite::Host for Guest {
       Ok(())
    }
 
-   fn enqueue(&mut self, event: String, json: String) -> Result<(), gateway::GatewayError> {
-      let id = crate::gateway::event(&event).ok_or(gateway::GatewayError::NotInThisBuild)?;
-      serde_json::from_str::<Json>(&json).map_err(|_| gateway::GatewayError::BadJson)?;
-      let links = Links::scan(&json);
-      if self.plugin.permissions.foreign(&links, |_| false).is_some() {
-         return Err(gateway::GatewayError::Refused);
+   fn destination_for(
+      &mut self,
+      source: Option<Resource<Payload>>,
+   ) -> Option<rewrite::Destination> {
+      let front = crate::account::current_user()?;
+      let store = if crate::platform()?.only_account(front) {
+         None
+      } else {
+         let address = self.table.get(&source?).ok()?.store?;
+         Some(crate::gateway::store_id(address))
+      };
+      Some(rewrite::Destination { front, store })
+   }
+
+   fn enqueue_for(
+      &mut self,
+      target: rewrite::Destination,
+      event: String,
+      json: String,
+   ) -> Result<(), gateway::GatewayError> {
+      let target = Destination {
+         front: target.front,
+         store: target.store,
+      };
+      if !target.active() {
+         return Err(gateway::GatewayError::TooLate);
       }
-      crate::gateway::enqueue(id, json);
-      Ok(())
+      self.queue_event(&event, json, Some(target))
+   }
+
+   fn enqueue(&mut self, event: String, json: String) -> Result<(), gateway::GatewayError> {
+      self.queue_event(&event, json, None)
    }
 
    fn enqueue_update(&mut self, message: Resource<Entity>) -> Result<(), gateway::GatewayError> {
@@ -719,7 +743,26 @@ impl rewrite::Host for Guest {
    }
 }
 
+impl Guest {
+   fn queue_event(
+      &self,
+      event: &str,
+      json: String,
+      target: Option<Destination>,
+   ) -> Result<(), gateway::GatewayError> {
+      let id = crate::gateway::event(event).ok_or(gateway::GatewayError::NotInThisBuild)?;
+      serde_json::from_str::<Json>(&json).map_err(|_| gateway::GatewayError::BadJson)?;
+      let links = Links::scan(&json);
+      if self.plugin.permissions.foreign(&links, |_| false).is_some() {
+         return Err(gateway::GatewayError::Refused);
+      }
+      crate::gateway::enqueue_for(id, json, target);
+      Ok(())
+   }
+}
+
 pub struct Payload {
+   store: Option<usize>,
    lease: Lease,
    name:  String,
 }
@@ -901,7 +944,8 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
          let payload = accessor.with(|mut access| {
             access.get().table.push(Payload {
                lease: lease.clone(),
-               name: name.to_owned(),
+               name:  name.to_owned(),
+               store: crate::gateway::handling_store(),
             })
          })?;
          let borrowed = Resource::new_borrow(payload.rep());
@@ -1017,6 +1061,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
       };
       Doc::shared(parsed)
    };
+   let store = crate::gateway::handling_store();
    let hooks = hooks_for(event, false, &lock(&current).parsed);
    for (session, tag) in hooks {
       let Some(session) = session.upgrade() else {
@@ -1033,6 +1078,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
                access.get().table.push(Payload {
                   lease: lease.clone(),
                   name,
+                  store,
                })
             })?;
             let borrowed = Resource::new_borrow(payload.rep());
@@ -1859,6 +1905,24 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       request: http::Request,
    ) -> Result<http::Response, http::FetchError> {
+      Guest::plugin_fetch(accessor, request, None).await
+   }
+
+   async fn fetch_with_redirects(
+      accessor: &Accessor<T, Self>,
+      request: http::Request,
+      hosts: Vec<String>,
+   ) -> Result<http::Response, http::FetchError> {
+      Guest::plugin_fetch(accessor, request, Some(hosts)).await
+   }
+}
+
+impl Guest {
+   async fn plugin_fetch<T: Send>(
+      accessor: &Accessor<T, HasSelf<Self>>,
+      request: http::Request,
+      hosts: Option<Vec<String>>,
+   ) -> Result<http::Response, http::FetchError> {
       let plugin = owner(accessor);
       let permissions = Arc::clone(&plugin.permissions);
       if !permissions.fetch(&request.url) {
@@ -1880,7 +1944,7 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          follow_redirects: false,
       };
       let sent = off_thread(&plugin, move || {
-         crate::fetch::send_within(fetch, |url| permissions.fetch(url))
+         crate::fetch::send_plugin(fetch, &permissions, hosts.as_deref())
       })
          .await
          .ok_or_else(|| http::FetchError::Network("no thread".to_owned()))?;
