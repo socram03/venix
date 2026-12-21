@@ -1,3 +1,5 @@
+import { addMenuAction } from "../../../shared/menu";
+
 const settings = phoenix.settings.define({
   angleBrackets: {
     type: "switch",
@@ -18,7 +20,7 @@ function formatUserUrl(userId: string): string {
   return settings.angleBrackets ? `<${url}>` : url;
 }
 
-const removeAction = phoenix.ui.addMenuAction?.({
+const removeAction = addMenuAction({
   target: "user",
   label: "Copy User URL",
   onPress(ctx) {

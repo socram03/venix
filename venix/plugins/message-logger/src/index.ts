@@ -1,4 +1,5 @@
 import { parseCsvIds, snowflakeToUnixSeconds } from "../../../shared/discord";
+import { addMenuAction, addMessageAction } from "../../../shared/menu";
 
 const RED_TEXT = 0xfff04747;
 const RED_OVERLAY = 0xfff23f43;
@@ -831,7 +832,7 @@ const editsAccessory = phoenix.ui.addMessageAccessory({
 
 // --- Context menu actions (Vencord parity, instant without confirmation dialogs) ---
 
-const toggleHighlightAction = phoenix.ui.addMessageAction({
+const toggleHighlightAction = addMessageAction({
   label: "Toggle Deleted Highlight",
   priority: 40,
   visible(ctx) {
@@ -846,7 +847,7 @@ const toggleHighlightAction = phoenix.ui.addMessageAction({
   },
 });
 
-const viewHistoryAction = phoenix.ui.addMessageAction({
+const viewHistoryAction = addMessageAction({
   label: "View Edit History",
   priority: 41,
   visible(ctx) {
@@ -878,7 +879,7 @@ const viewHistoryAction = phoenix.ui.addMessageAction({
   },
 });
 
-const clearMessageAction = phoenix.ui.addMessageAction({
+const clearMessageAction = addMessageAction({
   label: "Clear Message History",
   danger: true,
   priority: 42,
@@ -891,7 +892,7 @@ const clearMessageAction = phoenix.ui.addMessageAction({
   },
 });
 
-const clearChannelAction = phoenix.ui.addMenuAction?.({
+const clearChannelAction = addMenuAction({
   target: "channel",
   label: "Clear Message Log",
   danger: true,

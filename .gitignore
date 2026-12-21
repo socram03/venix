@@ -43,6 +43,7 @@
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
+!crates/runtime-desktop/src/venix-menu.ttf
 !crates/ui-desktop/src/dashboard.html
 !crates/ui-desktop/src/tools.sunbird.Sunbird.png
 !crates/themes/src/mobile/*.in

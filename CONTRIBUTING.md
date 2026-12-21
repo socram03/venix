@@ -29,6 +29,7 @@ venix/plugins/<plugin-name>/
 
 1. Create `venix/plugins/<name>/manifest.ts` and `venix/plugins/<name>/src/index.ts`.
    - Request only the minimum `permissions` needed (`"gateway"`, `"discord"`, `"http"`, `"messages"`, `"hooks"`).
+   - Register context menus with `addMenuAction` or `addMessageAction` from `venix/shared/menu.ts`. Pass `icon` for a native Mana icon or omit it for the Venix V on desktop. Submenu entries keep their own icons.
    - Clean up all UI registrations, listeners, and timers in `phoenix.onUnload(...)`.
    - Bump `version` in `manifest.ts` whenever a change should auto-update installed clients.
 2. Add the plugin name to `venix/profile.json` if it should be part of the default sync profile.

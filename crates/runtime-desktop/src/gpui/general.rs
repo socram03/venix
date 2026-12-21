@@ -55,18 +55,25 @@ pub(super) fn render_tab(
    };
 
    if !crate::settings::has_expandable_subnav() {
-      root = b.push_div(root, page::page_header(b, "Sunbird", Some(&sub)));
-      if let Some(notice) = page::status_notice(b, true) {
-         root = b.push_div(root, notice);
+      // Some builds support native sidebar pages but lack the custom entry
+      // needed for nested rows. Keep the same sections reachable in-page.
+      let mut bar = b.h_row(chrome::SPACE_SM, false);
+      for section in SunbirdSection::ALL {
+         let variant = if section == ui.sunbird_section {
+            BtnVariant::Primary
+         } else {
+            BtnVariant::Secondary
+         };
+         bar = b.push_button(
+            bar,
+            &format!("sunbird-section-{}", section.label()),
+            section.label(),
+            variant,
+            BtnSize::Small,
+            Action::SetSection(section),
+         );
       }
-      root = heading(b, root, "Updates");
-      root = b.push_div(root, updates_card(b, ui, true));
-      root = heading(b, root, "Startup");
-      root = b.push_div(root, startup_card(b));
-      root = heading(b, root, "Developer");
-      root = b.push_div(root, developer_card(b));
-      root = heading(b, root, "Community");
-      return b.push_div(root, community_card(b));
+      root = b.push_div(root, bar);
    }
 
    match ui.sunbird_section {
@@ -76,7 +83,7 @@ pub(super) fn render_tab(
             root = b.push_div(root, notice);
          }
          root = heading(b, root, "Updates");
-         root = b.push_div(root, updates_card(b, ui, false));
+         root = b.push_div(root, updates_card(b));
          root = heading(b, root, "Community");
          b.push_div(root, community_card(b))
       },
@@ -256,9 +263,8 @@ fn startup_card(b: &Builder) -> RawDiv {
    start_card
 }
 
-/// Sunbird's own update check and auto-update toggle; includes channel &
-/// Discord build rows inline only when the sidebar cannot split Developer out.
-fn updates_card(b: &Builder, ui: &UiState, include_channel: bool) -> RawDiv {
+/// Sunbird's own update check and auto-update toggle.
+fn updates_card(b: &Builder) -> RawDiv {
    let config = crate::config::load();
    let (desc, button, variant, action) = update_state();
    let mut card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
@@ -285,13 +291,9 @@ fn updates_card(b: &Builder, ui: &UiState, include_channel: bool) -> RawDiv {
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
    );
-   if include_channel {
-      card = push_channel_and_build_rows(b, card, ui, config);
-   } else {
-      #[cfg(target_os = "macos")]
-      if let Some(row) = discord_info_row(b) {
-         card = b.push_div(b.push_div(card, b.divider()), row);
-      }
+   #[cfg(target_os = "macos")]
+   if let Some(row) = discord_info_row(b) {
+      card = b.push_div(b.push_div(card, b.divider()), row);
    }
    card
 }
@@ -302,16 +304,6 @@ fn release_channel_card(b: &Builder, ui: &UiState) -> RawDiv {
    let config = crate::config::load();
    let card = b.card(12.0, 16.0, chrome::RADIUS_CARD, 0.22);
    let card = b.push_div(card, channel_row(b));
-   push_build_rows(b, card, ui, config)
-}
-
-fn push_channel_and_build_rows(
-   b: &Builder,
-   mut card: RawDiv,
-   ui: &UiState,
-   config: crate::config::LauncherConfig,
-) -> RawDiv {
-   card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    push_build_rows(b, card, ui, config)
 }
 
@@ -867,7 +859,7 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
             },
          );
          return (
-            desc,
+            status.unwrap_or(desc),
             "Apply Updates",
             BtnVariant::Primary,
             Action::ApplyUpdates,

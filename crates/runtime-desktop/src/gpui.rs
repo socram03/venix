@@ -488,7 +488,7 @@ type ActionRowFn = unsafe extern "C" fn(
    *mut RawButton,
 ) -> *mut RawDiv;
 /// Discord's `alloc_or_oom(align: usize, size: usize) -> *mut u8`.
-type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+pub type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
 #[cfg(x86_desktop)]
 type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 
@@ -817,6 +817,7 @@ fn set_all_plugins(on: bool) {
 #[derive(Clone)]
 enum Action {
    SetTab(Tab),
+   SetSection(SunbirdSection),
    SetFilter(PluginFilter),
    ToggleFilterMenu,
    ToggleManageMenu,
@@ -1028,6 +1029,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
       match action {
          Action::SetTab(tab) => {
             select_tab(tab);
+         },
+         Action::SetSection(section) => {
+            select_section(section);
+            crate::settings::refresh();
          },
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1424,7 +1429,7 @@ fn chain(f: DivMutFn, mut div: RawDiv) -> RawDiv {
 /// are located.
 pub fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
    // SAFETY: Discord's own `alloc_or_oom`, which aborts rather than return null.
-   SYMBOLS.get().map(|sym| unsafe { (sym.alloc_or_oom)(align, size) })
+   allocator().map(|alloc| unsafe { alloc(align, size) })
 }
 
 /// The `GpuiLayout` decoded from this `Discord.exe`.
@@ -1433,8 +1438,12 @@ pub fn layout() -> Option<&'static GpuiLayout> {
 }
 
 /// Discord's `alloc_or_oom`, once the builders are located.
+pub fn allocator() -> Option<AllocOrOomFn> {
+   SYMBOLS.get().map(|sym| sym.alloc_or_oom)
+}
+
 pub fn alloc_or_oom_addr() -> Option<usize> {
-   SYMBOLS.get().map(|sym| sym.alloc_or_oom as usize)
+   allocator().map(|alloc| alloc as usize)
 }
 
 /// A `Div`'s `StyleRefinement`, written through the decoded field offsets.
@@ -2276,18 +2285,6 @@ fn fallback_switch_row(
    {
       text_col = b.push_div(text_col, title);
    }
-   if let Some(desc) = description
-      && !desc.is_empty()
-      && let Some(sub) = b.text_line_sized(
-         desc,
-         muted_color,
-         gpui_px(chrome::TYPE_SUPPORT),
-         gpui_px(16.0),
-         None,
-      )
-   {
-      text_col = b.push_div(text_col, sub);
-   }
 
    let mut thumb = b.raw_div();
    b.style_div(&mut thumb, |s| {
@@ -2324,10 +2321,29 @@ fn fallback_switch_row(
       s.set(s.at.justify_content, JUSTIFY_BETWEEN);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
    });
-   if !label.is_empty() || description.is_some_and(|d| !d.is_empty()) {
+   if !label.is_empty() {
       row = b.push_div(row, text_col);
    }
    row = b.push_div(row, track);
+   // A long description in the horizontal flex row sets its intrinsic
+   // width and can push the track outside the card. Give it the full width
+   // below the control, keeping both lines in the same click target.
+   if let Some(desc) = description
+      && !desc.is_empty()
+      && let Some(mut sub) = b.text_line_sized(
+         desc,
+         muted_color,
+         gpui_px(chrome::TYPE_SUPPORT),
+         gpui_px(16.0),
+         None,
+      )
+   {
+      b.style_div(&mut sub, |s| s.length(s.at.size[0], W_FULL));
+      let stack = b.push_div(b.v_stack(2.0), row);
+      row = b.push_div(stack, sub);
+      b.style_div(&mut row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+   }
+
    let key = register_fallback_switch(vtbl, action_id, !checked);
    let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
    crate::modal::listen_mouse_down(&mut row, data, &FALLBACK_SWITCH_VTBL);

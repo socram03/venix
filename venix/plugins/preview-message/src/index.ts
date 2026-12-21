@@ -1,4 +1,5 @@
 import { parseJson } from "../../../shared/cache";
+import { addMessageAction } from "../../../shared/menu";
 
 const EYE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 5C6.5 5 2.1 8.4 1 12c1.1 3.6 5.5 7 11 7s9.9-3.4 11-7c-1.1-3.6-5.5-7-11-7zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm0-6.4a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8z"/></svg>';
@@ -124,7 +125,7 @@ const removePreviewCommand = phoenix.commands.register({
   },
 });
 
-const removeDismissAction = phoenix.ui.addMessageAction({
+const removeDismissAction = addMessageAction({
   label: "Dismiss Preview",
   visible(ctx) {
     return allPreviewIds.has(ctx.messageId);

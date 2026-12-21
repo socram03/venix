@@ -236,6 +236,9 @@ pub fn families() -> Vec<String> {
    out
 }
 
+#[cfg(windows)]
+mod menu;
+
 /// The system font collection's family names, the ones GPUI's DirectWrite
 /// text system finds by name, through raw COM vtables.
 #[cfg(windows)]
@@ -340,6 +343,7 @@ mod dwrite {
       // which takes its own reference to the never-released fallback.
       unsafe {
          let layout = *layout;
+         super::menu::apply(layout.cast(), text, len);
          let query: unsafe extern "system" fn(Com, *const Guid, *mut Com) -> i32 =
             method(layout, 0);
          if let Ok(layout2) = out("layout2", |o| {
@@ -836,6 +840,11 @@ mod tests {
       families_in,
       load,
    };
+
+   #[test]
+   fn venix_menu_face_has_the_expected_family() {
+      assert_eq!(families_in(include_bytes!("venix-menu.ttf")), ["Venix Menu"]);
+   }
 
    #[test]
    fn a_font_file_over_the_cap_is_refused() {

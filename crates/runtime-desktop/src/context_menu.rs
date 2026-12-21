@@ -261,6 +261,45 @@ pub struct ActionMeta {
    pub kind:        MenuTarget,
 }
 
+// Mana only takes built-in icon IDs. Keep the mark in the display label so
+// placement, callbacks and other users of the same Mana icon stay unchanged.
+const VENIX_ICON: &str = "res://ic_venix";
+const VENIX_PREFIX: &str = "𝙑\u{2002}";
+
+impl ActionMeta {
+   fn venix_mark(&self) -> bool {
+      self.parent.is_none() && self.icon.as_deref() == Some(VENIX_ICON)
+   }
+
+   fn menu_label(&self) -> std::borrow::Cow<'_, str> {
+      if self.venix_mark() {
+         format!("{VENIX_PREFIX}{}", self.label).into()
+      } else {
+         self.label.as_str().into()
+      }
+   }
+}
+
+/// Only select the custom font for a complete, registered Venix menu label.
+#[cfg(any(windows, test))]
+fn marked_label(text: &[u16], actions: &[ActionMeta]) -> bool {
+   actions.iter().any(|action| {
+      action.venix_mark()
+         && VENIX_PREFIX
+            .encode_utf16()
+            .chain(action.label.encode_utf16())
+            .eq(text.iter().copied())
+   })
+}
+
+#[cfg(windows)]
+pub fn is_venix_label(text: &[u16]) -> bool {
+   text.starts_with('𝙑'.encode_utf16(&mut [0; 2]))
+      && JS_ACTIONS
+         .try_read()
+         .is_ok_and(|actions| marked_label(text, &actions))
+}
+
 /// Which engine runs an action.
 #[derive(Clone, Copy, Debug)]
 pub enum Owner {
@@ -1621,6 +1660,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
          target,
       });
       let id = format!("{ITEM_ID}{token}");
+      let display = action.menu_label();
       let mut label: Text = [0; 3];
       let mut item = RawMenuItem::zeroed();
       // SAFETY: `text` fills the 24-byte `label` from the string; `new` builds
@@ -1628,7 +1668,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       // the label; `insert_menu_item` pushes via Discord's `Vec::push` and
       // rotates the new element into `at`.
       unsafe {
-         text(&raw mut label, action.label.as_ptr(), action.label.len());
+         text(&raw mut label, display.as_ptr(), display.len());
          new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
          insert_menu_item(vec, layout.size, at, || {
             push.push(vec.cast(), item.as_mut_ptr());
@@ -1697,7 +1737,7 @@ fn finish_item(
    props: usize,
    action: &ActionMeta,
 ) -> RawMenuItem {
-   let label_ss = SharedString::from_str(&action.label);
+   let label_ss = SharedString::from_str(&action.menu_label());
    let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
    // SAFETY: `props_new` fills `props_size` bytes at `props`, inside the item;
    // the builders take the item by value and return it through buffers that
@@ -1712,6 +1752,7 @@ fn finish_item(
       // Discord's own submenu rows carry no icon, so a child without one gets
       // none rather than the puzzle piece top-level rows fall back to.
       let icon = match (&action.icon, action.parent) {
+         _ if action.venix_mark() => None,
          (None, Some(_)) => None,
          (icon, _) => map_icon(icon.as_deref()),
       };
@@ -2229,6 +2270,28 @@ mod tests {
          parent:      None,
          owner:       Owner::Js,
       }
+   }
+
+   #[test]
+   fn venix_mark_is_scoped_to_the_registered_top_level_row() {
+      let mut row = meta("Copy User URL", false);
+      let marked = "𝙑\u{2002}Copy User URL";
+      let wide = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+      assert_eq!(row.menu_label(), "Copy User URL");
+      row.icon = Some(VENIX_ICON.to_owned());
+      assert_eq!(row.menu_label(), marked);
+      assert_eq!(row.label, "Copy User URL");
+      assert!(marked_label(&wide(marked), std::slice::from_ref(&row)));
+      assert!(!marked_label(
+         &wide("𝙑\u{2002}Other"),
+         std::slice::from_ref(&row)
+      ));
+      row.parent = Some(7);
+      assert_eq!(row.menu_label(), "Copy User URL");
+      row.parent = None;
+      row.icon = Some("res://ic_mana_link".to_owned());
+      assert_eq!(row.menu_label(), "Copy User URL");
+      assert!(!marked_label(&wide(marked), &[row]));
    }
 
    #[test]

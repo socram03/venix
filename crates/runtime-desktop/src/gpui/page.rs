@@ -148,7 +148,7 @@ pub(super) fn status_notice(b: &Builder, include_all: bool) -> Option<RawDiv> {
          let plural = if failed == 1 { "patch" } else { "patches" };
          alerts.push(Alert {
             title:  format!("{failed} {plural} off on this Discord build"),
-            body:   "Some features did not hook; see Patch Health under Startup below.".to_owned(),
+            body:   "Open Startup to see which features are off under Patch Health.".to_owned(),
             tint:   b.theme.warning,
             button: None,
          });

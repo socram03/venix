@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { withMenuIcon } from "../shared/menu";
 import {
   loadBuiltPlugin,
   readExternalIndex,
@@ -42,6 +43,20 @@ describe("build artifacts & Sunbird repository index", () => {
   });
 });
 
+describe("Venix menu icons", () => {
+  test("keeps the plugin's icon and leaves submenu rows alone", () => {
+    const custom = { label: "Copy", icon: "res://ic_mana_link" };
+    expect(withMenuIcon(custom, "windows")).toEqual(custom);
+    const submenu = { label: "More", children: [{ label: "Copy", onPress() {} }] };
+    expect(withMenuIcon(submenu, "windows")).toEqual({
+      ...submenu,
+      icon: "res://ic_venix",
+    });
+    expect(withMenuIcon(submenu, "android")).toBe(submenu);
+    expect(withMenuIcon(submenu, "ios")).toBe(submenu);
+  });
+});
+
 describe("copy-user-urls", () => {
   test("copies formatted user URL and respects angleBrackets toggle", () => {
     const h = loadBuiltPlugin("copy-user-urls");
@@ -51,6 +66,7 @@ describe("copy-user-urls", () => {
 
     const action = h.menuActions[0]!;
     expect(action.target).toBe("user");
+    expect(action.icon).toBe("res://ic_venix");
 
     action.onPress?.({
       target: "user",
@@ -206,6 +222,7 @@ describe("preview-message", () => {
 
     // Dismiss action only visible on preview messages.
     const dismiss = h.messageActions[0]!;
+    expect(dismiss.icon).toBe("res://ic_venix");
     expect(
       dismiss.visible?.({ ...ctx, messageId: h.localMessages[1]!.id }),
     ).toBe(true);
@@ -1358,6 +1375,7 @@ describe("message-logger", () => {
     const channelClear = h.menuActions.find(
       (a) => a.target === "channel" && a.label === "Clear Message Log",
     )!;
+    expect(channelClear.icon).toBe("res://ic_venix");
     expect(
       channelClear.visible?.({
         target: "channel",
