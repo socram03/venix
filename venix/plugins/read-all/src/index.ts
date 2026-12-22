@@ -50,6 +50,8 @@ interface GuildSettingsPayload {
   }[];
 }
 
+// Like the desktop Mark As Read plugin, use the channel and its read state.
+// The fifth channel_access field can be false even with pending mentions.
 const UNREAD_SQL = `
 SELECT
   json_extract(CAST(c.v AS TEXT), '$.id') AS channel_id,
@@ -67,10 +69,8 @@ SELECT
 FROM channels c
 LEFT JOIN read_states r ON r.k = substr(c.k, -20)
 LEFT JOIN guilds g ON g.k = substr(c.k, 1, 20)
-LEFT JOIN channel_access a ON a.k = c.k
 WHERE
   coalesce(json_extract(CAST(c.v AS TEXT), '$.type'), 0) NOT IN (4, 14)
-  AND coalesce(json_extract(CAST(a.v AS TEXT), '$[4]'), 1) != 0
   AND (
     max(
       CAST(coalesce(json_extract(CAST(c.v AS TEXT), '$.last_message_id'), '0') AS INTEGER),
@@ -86,6 +86,7 @@ WHERE
       ) AS INTEGER
     )
     OR coalesce(json_extract(CAST(r.v AS TEXT), '$.mention_count'), 0) > 0
+    OR coalesce(json_extract(CAST(r.v AS TEXT), '$.badge_count'), 0) > 0
   )
 `;
 

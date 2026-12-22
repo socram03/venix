@@ -659,6 +659,47 @@ describe("quick-reply", () => {
 });
 
 describe("read-all", () => {
+  test("includes mentions, unread messages and badge-only channels even when the access tuple ends in false", async () => {
+    const h = loadBuiltPlugin("read-all");
+    const guild = "100000000000000031";
+    const ping = "200000000000000031";
+    const unread = "200000000000000032";
+    const badge = "200000000000000033";
+    const read = "200000000000000034";
+    for (const id of [ping, unread, badge, read]) {
+      const key = `${pad(guild)}:${pad(id)}`;
+      h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+        key, JSON.stringify({ id, guild_id: guild, type: 0, last_message_id: "500" }),
+      ]);
+      h.db.run("INSERT INTO channel_access (k, v) VALUES (?, ?)", [
+        key, JSON.stringify([66560, 66560, null, 0, false]),
+      ]);
+      h.db.run("INSERT INTO read_states (k, v) VALUES (?, ?)", [
+        pad(id), JSON.stringify({
+          ack_message_id: "500",
+          last_message_id: id === unread ? "600" : "500",
+          mention_count: id === ping ? 1 : 0,
+          badge_count: id === badge ? 1 : 0,
+        }),
+      ]);
+    }
+
+    h.serverListButtons[0]!.options.onPress();
+    await Bun.sleep(0);
+    expect(h.apiCalls).toEqual([{
+      method: "POST",
+      path: "/read-states/ack-bulk",
+      body: {
+        read_states: [
+          { channel_id: ping, message_id: "500", read_state_type: 0 },
+          { channel_id: unread, message_id: "600", read_state_type: 0 },
+          { channel_id: badge, message_id: "500", read_state_type: 0 },
+        ],
+      },
+    }]);
+    h.unload();
+  });
+
   test("marks unread servers as read via ack-bulk while respecting blacklist, muted, and DM settings", async () => {
     const h = loadBuiltPlugin("read-all");
     const btn = h.serverListButtons[0]!;
