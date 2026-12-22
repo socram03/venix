@@ -43,7 +43,7 @@ https://github.com/socram03/venix/releases/download/venix-latest/external.json
 | `better-upload-button` | none | Single-click `+` opens the native file picker directly; Shift+click or right-click opens the attachment menu. |
 | `copy-user-urls` | none | Adds **Copy User URL** to user context menus. |
 | `favorite-emoji-first` | none | Prioritizes configured favorite emojis at the top of `:` autocomplete. |
-| `fix-images-quality` | `gateway`, `discord` | Forces `quality=lossless` on media proxy URLs or rewrites still images to original `cdn.discordapp.com`. |
+| `fix-images-quality` | `gateway`, `discord` | Loads original still images from Discord's CDN by default and requests lossless quality for proxy previews. |
 | `force-owner-crown` | `gateway` | Always shows the guild owner crown even when hoisted roles hide it. |
 | `message-link-embeds` | `gateway`, `discord` | Renders linked Discord messages as native GPUI message cards with origin server header, role color, avatar, clan tag, syntax-highlighted codeblocks, and inline images. |
 | `message-logger` | `gateway`, `discord`, `messages` | Vencord-style message logger: keeps deleted messages (Red text or Red overlay + Toggle Deleted Highlight), inline edit history, removed attachments, Edit History viewer, and instant per-message/channel clear without confirmation dialogs. |

@@ -935,9 +935,9 @@ describe("favorite-emoji-first", () => {
 });
 
 describe("fix-images-quality", () => {
-  test("upgrades still image proxy URLs to lossless or original CDN without touching GIFs", async () => {
+  test("loads originals by default, keeps GIFs intact and uses lossless previews when disabled", async () => {
     const h = loadBuiltPlugin("fix-images-quality");
-    expect(h.losslessMediaModes).toEqual(["lossless"]);
+    expect(h.losslessMediaModes).toEqual(["original"]);
     const ch = "777000000000000001";
 
     const res = await h.triggerResponseHooks("GET", `/channels/${ch}/messages?limit=50`, 200, [
@@ -950,7 +950,7 @@ describe("fix-images-quality", () => {
             filename: "photo.png",
             content_type: "image/png",
             url: "https://cdn.discordapp.com/attachments/1/2/photo.png?ex=1",
-            proxy_url: "https://media.discordapp.net/attachments/1/2/photo.png?ex=1&format=webp",
+            proxy_url: "https://media.discordapp.net/attachments/1/2/photo.png?ex=1&format=webp&width=320",
           },
           {
             id: "a2",
@@ -965,15 +965,14 @@ describe("fix-images-quality", () => {
 
     const msgs = res.body as Phoenix.Message[];
     expect(msgs[0]?.attachments?.[0]?.proxy_url).toBe(
-      "https://media.discordapp.net/attachments/1/2/photo.png?ex=1&format=webp&quality=lossless",
+      "https://cdn.discordapp.com/attachments/1/2/photo.png?ex=1",
     );
     expect(msgs[0]?.attachments?.[1]?.proxy_url).toBe(
       "https://media.discordapp.net/attachments/1/2/anim.gif",
     );
 
-    // Switch to originalImagesInChat and verify gateway hook swaps to cdn.discordapp.com.
-    h.setSetting("originalImagesInChat", true);
-    expect(h.losslessMediaModes).toEqual(["original"]);
+    h.setSetting("originalImagesInChat", false);
+    expect(h.losslessMediaModes).toEqual(["lossless"]);
     const live = h.runGatewayBeforeHooks("messageCreate", {
       id: "2",
       channel_id: ch,
@@ -988,7 +987,7 @@ describe("fix-images-quality", () => {
       ],
     });
     expect(live && (live as Phoenix.Message).attachments?.[0]?.proxy_url).toBe(
-      "https://cdn.discordapp.com/attachments/1/2/shot.jpg?ex=2",
+      "https://media.discordapp.net/attachments/1/2/shot.jpg?ex=2&quality=lossless",
     );
 
     h.unload();

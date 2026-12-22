@@ -21,7 +21,7 @@ const settings = phoenix.settings.define({
     title: "Load original CDN images in chat",
     description:
       "Replace media.discordapp.net proxy URLs with original cdn.discordapp.com URLs for still images",
-    default: false,
+    default: true,
     onChange() {
       syncNativeQuality();
     },
