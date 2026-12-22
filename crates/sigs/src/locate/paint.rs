@@ -356,7 +356,6 @@ fn tagged_paints(ix: &Index<'_>, image: Func<'_>) -> Found<Paints> {
 }
 
 /// The arguments of `paint_image` needed to paint the picture again.
-#[cfg(x86_desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Picture {
    /// The flag that paints the picture in grayscale.
@@ -367,15 +366,15 @@ pub struct Picture {
    pub image:  usize,
 }
 
-/// The arguments of `paint_image`, at `image`.
+/// The remaining arguments of the image painter identified by [`paints`].
 ///
 /// The flag is the one it reads a byte of, and of the two left beside the
 /// window, the bounds and the corners, it reads through the picture but not
 /// through the frame number.
-#[cfg(x86_desktop)]
-pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
-   let steps = ix.func(image)?.steps();
-   let bounds = (1..8)
+pub fn picture(ix: &Index<'_>, paints: &Paints) -> Found<Picture> {
+   let steps = ix.func(paints.image)?.steps();
+   let slots = element_slots(ix.isa);
+   let bounds = (1..slots)
       .filter(|&index| reads(ix, &steps, index) == (u16::MAX, true))
       .collect::<Vec<_>>();
    let bounds: [usize; 2] = bounds
@@ -403,7 +402,10 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
       })
       .collect::<Vec<_>>();
    let gray = only(bytes, "paint_image's gray flag")?;
-   let corners = subject(ix, &steps, "paint_image's corners")?;
+   let corners = paints.subject[1];
+   if gray >= slots || corners >= gray || bounds.iter().any(|&i| i == corners || i >= gray) {
+      return Err("paint_image's arguments overlap or exceed the call frame".to_owned());
+   }
    let pictures = (1..gray)
       .filter(|index| !bounds.contains(index) && *index != corners)
       .filter(|&index| reads(ix, &steps, index) != (0, false))
@@ -545,6 +547,7 @@ fn reads(ix: &Index<'_>, steps: &[Step], index: usize) -> (u16, bool) {
 /// `callees`, a function they hand it to.
 fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u16, bool) {
    let (mut within, mut past, mut held) = (0u16, false, Held::default());
+   let mut edges = [false; 2];
    flow::follow(ix.isa, steps, arg, |step, holds| {
       if callees
          && let Op::Call(callee) = step.op
@@ -588,10 +591,22 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u1
                .iter()
                .any(|&half| held.field(half, 8, holds) == Some(8));
          }
+         // Win64's intersection helper computes x + width and y + height
+         // separately. Require both sums from the same argument.
+         if let Float::AddScalar { dst, b } = float {
+            match (
+               held.field(Operand::Reg(dst), 4, holds),
+               held.field(b, 4, holds),
+            ) {
+               (Some(0), Some(8)) | (Some(8), Some(0)) => edges[0] = true,
+               (Some(4), Some(12)) | (Some(12), Some(4)) => edges[1] = true,
+               _ => {},
+            }
+         }
          held.apply(&float, holds);
       }
    });
-   (within, past)
+   (within, past || edges == [true, true])
 }
 
 /// Reads [`QuadShape`] off `paint_quad`, which turns the quad into the
@@ -890,6 +905,7 @@ impl Held {
             self.renew(dst);
          },
          Float::Add { dst, .. }
+         | Float::AddScalar { dst, .. }
          | Float::Mul { dst, .. }
          | Float::MulLanes { dst, .. }
          | Float::Write(dst) => {
@@ -951,6 +967,11 @@ pub(super) enum Float {
       src: Reg,
    },
    Zero(Reg),
+   /// `dst += b` for the low float only.
+   AddScalar {
+      dst: Reg,
+      b:   Operand,
+   },
    /// `dst = a + b`, lane by lane.
    Add {
       dst: Reg,
@@ -1001,6 +1022,7 @@ impl Float {
       match *self {
          Self::Load(ref load) => Some((load.base, load.offset, load.regs.len() * load.size)),
          Self::Add { b, .. }
+         | Self::AddScalar { b, .. }
          | Self::Mul { b, .. }
          | Self::MulLanes { b, .. }
          | Self::Cmp(_, b) => {
@@ -1137,6 +1159,7 @@ fn x86_float(ix: &Index<'_>, step: &Step) -> Option<Float> {
       (Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor, Operand::Reg(dst), _) if a == b => {
          Float::Zero(dst)
       },
+      (Mnemonic::Addss, Operand::Reg(dst), Some(b)) => Float::AddScalar { dst, b },
       (Mnemonic::Addps, Operand::Reg(dst), Some(b)) => {
          Float::Add {
             dst,
@@ -1215,10 +1238,36 @@ const fn writes_float(word: u32) -> bool {
 #[cfg(test)]
 mod tests {
    use super::subject;
-   use crate::index::test_image::{
-      BASE,
-      arm64,
+   use crate::index::{
+      Index,
+      Isa,
+      test_image::{
+         BASE,
+         arm64,
+         macho,
+      },
    };
+
+   #[test]
+   fn win64_bounds_require_both_scalar_edges_from_the_same_rectangle() {
+      let read = |width, height, source| {
+         let image = macho(
+            vec![
+               0xF3, 0x0F, 0x10, 0x02, // movss xmm0, [rdx]
+               0xF3, 0x0F, 0x10, 0x4A, 4, // movss xmm1, [rdx + 4]
+               0xF3, 0x0F, 0x58, 0x42, width, // addss xmm0, [rdx + width]
+               0xF3, 0x0F, 0x58, source, height, // addss xmm1, [rdx or rcx + height]
+               0xC3,
+            ],
+            &[1],
+         );
+         let ix = Index::new(&image, Isa::X86_64 { win64: true });
+         super::reads(&ix, &ix.func(BASE).unwrap().steps(), 1)
+      };
+      assert_eq!(read(8, 12, 0x4A), (u16::MAX, true));
+      assert_eq!(read(12, 8, 0x4A), (u16::MAX, false));
+      assert_eq!(read(8, 12, 0x49), (0x0FFF, false));
+   }
 
    #[test]
    fn the_subject_is_the_one_color_or_corners() {

@@ -2106,13 +2106,13 @@ pub const LOCATORS: &[Locator] = &[
          Ok(format!("{found:x?}"))
       },
    },
-   #[cfg(x86_desktop)]
+   #[cfg(desktop_locators)]
    Locator {
       name:     "picture arguments",
       families: DESKTOP,
       run:      |ix| {
          on_profiles_target(ix, || {
-            paint::picture(ix, paint::paints(ix)?.image).map(|found| format!("{found:?}"))
+            paint::picture(ix, &paint::paints(ix)?).map(|found| format!("{found:?}"))
          })
       },
    },

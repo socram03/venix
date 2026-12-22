@@ -387,11 +387,11 @@ fn seen(path: &[&[u8]]) -> bool {
 
 /// Locates what element rules hook where they run, and says nothing elsewhere
 /// until a theme brings them.
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
    if !elements_target(Isa::HOST, image.format) {
       *OFF.lock().unwrap_or_else(PoisonError::into_inner) =
          Some("element rules need macOS on Apple silicon or x86-64 Linux or Windows".to_owned());
-      return;
+      return Ok(());
    }
    let found = (|| {
       let layout = crate::located::ELEMENT_LAYOUT.get(ix)?;
@@ -409,23 +409,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let outside = found.targets().into_iter().find(|&target| !image.is_code(target));
       outside.map_or(Ok(found), |target| Err(format!("{target:#x} is not in Discord's code")))
    });
-   match found {
-      Ok(found) => {
-         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-         gray::install(ix);
-         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-         {
-            lens::install(image, ix);
-            #[cfg(windows)]
-            sharp::install(image, ix);
-         }
-         if found.paints.clips.is_none() {
-            log::warn!("server row: no window content masks, its markers stay upright");
-         }
-         let _ = FOUND.set(found);
-      },
-      Err(err) => off(err),
+   let found = found.inspect_err(|err| off(err.clone()))?;
+   // These effects depend on element rules, but none is required to apply a theme.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   {
+      crate::health::feature("gray_pictures", || gray::install(ix));
+      crate::health::feature("image_lens", || lens::install(image, ix));
+      #[cfg(windows)]
+      crate::health::feature("sharp_pictures", || sharp::install(image, ix));
    }
+   if found.paints.clips.is_none() {
+      log::warn!("server row: no window content masks, its markers stay upright");
+   }
+   let _ = FOUND.set(found);
+   Ok(())
 }
 
 impl Found {

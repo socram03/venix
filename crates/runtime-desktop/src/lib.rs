@@ -661,7 +661,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
-   feature("element_rules", || elements::install(&image, &ix));
+   health::record(
+      "element_rules",
+      health::Kind::Feature,
+      elements::install(&image, &ix),
+   );
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]

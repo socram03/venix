@@ -385,7 +385,7 @@ pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
-   locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+   locate::paint::picture(ix, &ELEMENT_PAINTS.get(ix)?)
 });
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
