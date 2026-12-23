@@ -2136,6 +2136,8 @@ declare namespace Phoenix {
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
     /// only.
     disableCallIdle?(timer: "dmCall" | "guildAfk"): Remover;
+    /// Only show unread mentions on the macOS Dock or Windows taskbar until released.
+    mentionBadgeOnly?(): Remover;
     /// Lets avatars opened in the media viewer be copied and saved, with the viewer's menu and
     /// buttons, the way attachments are, until the returned function runs. It applies to the
     /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op

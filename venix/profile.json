@@ -9,6 +9,7 @@
     "copy-user-urls",
     "favorite-emoji-first",
     "fix-images-quality",
+    "fix-notification-badge",
     "force-owner-crown",
     "message-link-embeds",
     "message-logger",

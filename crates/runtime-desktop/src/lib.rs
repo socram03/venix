@@ -123,6 +123,8 @@ mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+#[cfg(any(windows, target_os = "macos"))]
+mod mention_badge;
 mod unread_badge;
 mod user_link;
 mod user_panel;

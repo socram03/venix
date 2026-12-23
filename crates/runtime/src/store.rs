@@ -382,6 +382,40 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
       .query(database, sql, args)
 }
 
+/// Only channel mentions count towards the application icon.
+///
+/// Check unread DMs for explicit mentions. Message keys are padded snowflakes.
+#[cfg(feature = "sqlite")]
+pub fn unread_mentions(database: &Path) -> Result<u32, StoreError> {
+   const SQL: &str = "
+      WITH pending AS (
+         SELECT k, json_extract(CAST(v AS TEXT), '$.mention_count') AS mentions,
+                json_extract(CAST(v AS TEXT), '$.ack_message_id') AS ack
+         FROM read_states WHERE mentions > 0
+      )
+      SELECT coalesce(sum(CASE
+         WHEN substr(c.k, 1, 21) != '00000000000000000000:' THEN r.mentions
+         ELSE min(r.mentions, (
+            SELECT count(*) FROM messages m
+            WHERE m.k > r.k || ':' || printf('%020d', coalesce(r.ack, 0))
+              AND m.k < r.k || ';'
+              AND EXISTS (
+                 SELECT 1 FROM json_each(CAST(m.v AS TEXT), '$.mentions') ping
+                 WHERE json_extract(ping.value, '$.id') =
+                       (SELECT json_extract(CAST(v AS TEXT), '$.id') FROM meta WHERE k = 'me')
+              )
+         )) END), 0) AS total
+      FROM channels c JOIN pending r ON r.k = substr(c.k, -20)";
+   match sqlite(database, SQL, &[])?.first("total") {
+      Some(Cell::Integer(total)) => Ok(u32::try_from(*total).unwrap_or(u32::MAX)),
+      _ => {
+         Err(StoreError::Sql {
+            message: "invalid mention total".into(),
+         })
+      },
+   }
+}
+
 /// Runs a single statement against a read-only view of Phoenix's cache.
 #[cfg(feature = "sqlite")]
 pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
@@ -533,6 +567,46 @@ mod tests {
          None
       );
       fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[cfg(feature = "sqlite")]
+   #[test]
+   fn mentions_ignore_badges_orphans_and_ordinary_dms() {
+      let dir = std::env::temp_dir().join(format!("phoenix-mentions-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      let db = dir.join("cache.sqlite");
+      let conn = Connection::open(&db).unwrap();
+      conn
+         .execute_batch(
+            r#"
+         CREATE TABLE channels (k TEXT PRIMARY KEY);
+         CREATE TABLE messages (k TEXT PRIMARY KEY, v BLOB);
+         CREATE TABLE read_states (k TEXT PRIMARY KEY, v BLOB);
+         CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB);
+         INSERT INTO meta VALUES ('me', '{"id":"42"}');
+         INSERT INTO channels VALUES ('00000000000000000001:00000000000000000010'),
+           ('00000000000000000001:00000000000000000011'),
+           ('00000000000000000000:00000000000000000012');
+         INSERT INTO read_states VALUES
+           ('00000000000000000010', '{"mention_count":2,"badge_count":7}'),
+           ('00000000000000000011', '{"mention_count":0,"badge_count":9}'),
+           ('00000000000000000012', '{"mention_count":3,"ack_message_id":"100"}'),
+           ('00000000000000000013', '{"mention_count":40}');
+         INSERT INTO messages VALUES
+           ('00000000000000000012:00000000000000000100', '{"mentions":[{"id":"42"}]}'),
+           ('00000000000000000012:00000000000000000101', '{}'),
+           ('00000000000000000012:00000000000000000102', '{"mentions":[{"id":"43"}]}'),
+           ('00000000000000000012:00000000000000000103', '{"mentions":[{"id":"42"}]}');
+      "#,
+         )
+         .unwrap();
+      assert_eq!(unread_mentions(&db).unwrap(), 3);
+      conn
+         .execute_batch("DELETE FROM messages; DELETE FROM read_states WHERE k LIKE '%10'")
+         .unwrap();
+      assert_eq!(unread_mentions(&db).unwrap(), 0);
+      drop(conn);
+      fs::remove_dir_all(dir).unwrap();
    }
 
    #[cfg(feature = "sqlite")]

@@ -73,6 +73,7 @@ export interface LoadedPluginHarness {
   triggerActionResult: boolean;
   favoriteEmojiSets: string[][];
   losslessMediaModes: string[];
+  mentionBadgeOnly: boolean;
   betterUploadEnabled: boolean;
   doubleClickVoiceEnabled: boolean;
   alwaysTrustConfigs: { domain: boolean; protocol: boolean }[];
@@ -182,7 +183,7 @@ function matchesFilter(
   return true;
 }
 
-export function loadBuiltPlugin(name: string): LoadedPluginHarness {
+export function loadBuiltPlugin(name: string, sleep = (ms: number) => Bun.sleep(ms)): LoadedPluginHarness {
   const filePath = join(DIST_DIR, `${name}.js`);
   const source = readFileSync(filePath, "utf8");
   const banner = parseSunbirdBanner(source);
@@ -261,9 +262,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
       warn() {},
       error() {},
     },
-    async sleep(ms: number) {
-      await Bun.sleep(ms);
-    },
+    sleep,
     storage: {
       get(key: string) {
         return storageData.get(key);
@@ -608,6 +607,12 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
           if (idx >= 0) losslessMediaModes.splice(idx, 1);
         };
       },
+      mentionBadgeOnly() {
+        harness.mentionBadgeOnly = true;
+        return () => {
+          harness.mentionBadgeOnly = false;
+        };
+      },
       enableBetterUploadButton() {
         harness.betterUploadEnabled = true;
         return () => {
@@ -701,6 +706,7 @@ export function loadBuiltPlugin(name: string): LoadedPluginHarness {
     triggerActionResult: true,
     favoriteEmojiSets,
     losslessMediaModes,
+    mentionBadgeOnly: false,
     betterUploadEnabled: false,
     doubleClickVoiceEnabled: false,
     alwaysTrustConfigs,

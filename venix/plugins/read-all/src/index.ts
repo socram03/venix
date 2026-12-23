@@ -1,9 +1,8 @@
 import { parseCsvIds } from "../../../shared/discord";
 
 const ACK_BATCH_SIZE = 100;
-const ACK_CONCURRENCY = 3;
-const MAX_RATE_LIMIT_RETRIES = 4;
-const MAX_RETRY_WAIT_MS = 10_000;
+const BATCH_SPACING_MS = 1100;
+const MAX_RATE_LIMIT_RETRIES = 6;
 const READ_STATE_CHANNEL = 0;
 const READ_STATE_GUILD_EVENT = 1;
 const READ_STATE_NOTIFICATION_CENTER = 2;
@@ -131,6 +130,15 @@ const settings = phoenix.settings.define({
 });
 
 let busy = false;
+let generation = 0;
+let retryAt = 0;
+
+phoenix.onAccountSwitch(() => {
+  generation++;
+  retryAt = 0;
+  busy = false;
+  serverButton?.update({ label: "Read All" });
+});
 
 function isMuteActive(
   muted: boolean | undefined,
@@ -144,18 +152,6 @@ function isMuteActive(
   return Number.isNaN(parsed) || parsed > nowMs;
 }
 
-function formatError(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === "string") return err;
-  try {
-    const serialized = JSON.stringify(err);
-    if (serialized && serialized !== "{}") return serialized;
-  } catch {
-    // ignore
-  }
-  return String(err);
-}
-
 function pickSnowflake(...values: (string | number | null | undefined)[]): string | null {
   for (const value of values) {
     if (value == null) continue;
@@ -166,67 +162,48 @@ function pickSnowflake(...values: (string | number | null | undefined)[]): strin
 }
 
 async function postWithRetry(
+  run: number,
   path: string,
-  body: object | string | undefined,
+  body: object,
+  progress: string,
   allowNotFound = false,
 ): Promise<void> {
-  for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
-    const res = await phoenix.discord.post(path, body);
-    if (res.ok || (allowNotFound && res.status === 404)) return;
-    if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
-      let waitMs = 1500;
-      try {
-        const parsed = res.json<{ retry_after?: number }>();
-        if (typeof parsed?.retry_after === "number" && Number.isFinite(parsed.retry_after)) {
-          waitMs = Math.ceil(parsed.retry_after * 1000) + 100;
-        }
-      } catch {
-        // default wait
-      }
-      await phoenix.sleep(Math.min(Math.max(waitMs, 200), MAX_RETRY_WAIT_MS));
-      continue;
+  for (let attempt = 0; run === generation; attempt++) {
+    const wait = retryAt - Date.now();
+    if (wait > 0) {
+      serverButton?.update({ label: `Wait ${Math.ceil(wait / 1000)}s` });
+      await phoenix.sleep(wait);
+      if (run !== generation) return;
     }
-    const detail = res.text().slice(0, 240);
-    throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
-  }
-}
+    serverButton?.update({ label: progress });
+    const res = await phoenix.discord.post(path, body);
+    if (run !== generation || res.ok || (allowNotFound && res.status === 404)) return;
+    if (res.status !== 429) throw new Error(`HTTP ${res.status}`);
 
-async function sendBatchesFast(
-  items: { channel_id: string; message_id: string; read_state_type: number }[],
-): Promise<void> {
-  const chunks: { channel_id: string; message_id: string; read_state_type: number }[][] = [];
-  for (let i = 0; i < items.length; i += ACK_BATCH_SIZE) {
-    chunks.push(items.slice(i, i + ACK_BATCH_SIZE));
+    // One queue for this account. A longer Discord cooldown always wins.
+    let delay = 1000 * 2 ** attempt;
+    try {
+      const seconds = res.json<{ retry_after?: number }>().retry_after;
+      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
+        delay = Math.max(delay, Math.ceil(seconds * 1000));
+      }
+    } catch {
+      // A non-JSON 429 still needs backoff.
+    }
+    retryAt = Date.now() + delay + 150;
+    if (attempt >= MAX_RATE_LIMIT_RETRIES || delay > 120_000) {
+      throw new Error("Rate limited");
+    }
   }
-  let next = 0;
-  const workers = Math.min(ACK_CONCURRENCY, chunks.length);
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (next < chunks.length) {
-        const idx = next;
-        next += 1;
-        await postWithRetry("/read-states/ack-bulk", { read_states: chunks[idx]! });
-      }
-    }),
-  );
-}
-
-async function ackNotificationCenterItems(itemIds: string[]): Promise<void> {
-  let next = 0;
-  const workers = Math.min(ACK_CONCURRENCY, itemIds.length);
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (next < itemIds.length) {
-        const idx = next;
-        next += 1;
-        await postWithRetry(`/users/@me/notification-center/items/${itemIds[idx]!}/ack`, {}, true);
-      }
-    }),
-  );
 }
 
 async function markAllRead(): Promise<void> {
   if (busy) return;
+  const run = generation;
+  if (retryAt > Date.now()) {
+    phoenix.ui.toast(`Read All: try again in ${Math.ceil((retryAt - Date.now()) / 1000)}s`);
+    return;
+  }
   busy = true;
   serverButton?.update({ label: "..." });
 
@@ -349,21 +326,30 @@ async function markAllRead(): Promise<void> {
       }
     }
 
-    if (ackItems.length === 0 && notificationItemIds.length === 0) {
-      return;
-    }
-
-    if (ackItems.length > 0) {
-      await sendBatchesFast(ackItems);
-    }
-    if (notificationItemIds.length > 0) {
-      await ackNotificationCenterItems(notificationItemIds);
+    const batches = Math.ceil(ackItems.length / ACK_BATCH_SIZE);
+    const total = batches + notificationItemIds.length;
+    for (let index = 0; index < total && run === generation; index++) {
+      if (index > 0 && index !== batches) await phoenix.sleep(BATCH_SPACING_MS);
+      const progress = `${index + 1}/${total}`;
+      if (index < batches) {
+        const start = index * ACK_BATCH_SIZE;
+        await postWithRetry(run, "/read-states/ack-bulk", {
+          read_states: ackItems.slice(start, start + ACK_BATCH_SIZE),
+        }, progress);
+      } else {
+        const id = notificationItemIds[index - batches]!;
+        await postWithRetry(run, `/users/@me/notification-center/items/${id}/ack`, {}, progress, true);
+      }
     }
   } catch (err) {
-    const reason = formatError(err);
-    phoenix.log.warn(`read-all: failed to mark as read: ${reason}`);
-    phoenix.ui.toast(`Couldn't mark channels as read (${reason.slice(0, 60)})`);
+    if (run !== generation) return;
+    const reason = err instanceof Error && /^HTTP \d{3}$/.test(err.message) ? err.message : "request failed";
+    const seconds = Math.ceil((retryAt - Date.now()) / 1000);
+    const message = seconds > 0 ? `rate limited, try again in ${seconds}s` : reason;
+    phoenix.log.warn(`read-all: ${message}`);
+    phoenix.ui.toast(`Read All incomplete (${message})`);
   } finally {
+    if (run !== generation) return;
     busy = false;
     serverButton?.update({ label: "Read All" });
   }
@@ -377,6 +363,7 @@ const serverButton = phoenix.ui.addServerListButton?.({
 });
 
 phoenix.onUnload(() => {
+  generation++;
   serverButton?.();
   busy = false;
 });

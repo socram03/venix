@@ -12,6 +12,7 @@ const EXPECTED_PLUGINS = [
   "copy-user-urls",
   "favorite-emoji-first",
   "fix-images-quality",
+  "fix-notification-badge",
   "force-owner-crown",
   "message-link-embeds",
   "message-logger",
@@ -658,7 +659,115 @@ describe("quick-reply", () => {
   });
 });
 
+test("fix-notification-badge releases the app icon without acknowledging messages", () => {
+  const h = loadBuiltPlugin("fix-notification-badge");
+  expect(h.mentionBadgeOnly).toBe(true);
+  h.unload();
+  expect(h.mentionBadgeOnly).toBe(false);
+  expect(h.apiCalls).toEqual([]);
+});
+
 describe("read-all", () => {
+  function unreadChannels(h: ReturnType<typeof loadBuiltPlugin>, count: number) {
+    for (let i = 1; i <= count; i++) {
+      const id = String(i);
+      h.db.run("INSERT INTO channels (k, v) VALUES (?, ?)", [
+        `${pad("42")}:${pad(id)}`, JSON.stringify({ id, guild_id: "42", last_message_id: "500" }),
+      ]);
+    }
+  }
+
+  test("a 429 pauses the whole queue and retries only the failed batch", async () => {
+    const waits: number[] = [];
+    const gate = Promise.withResolvers<void>();
+    const h = loadBuiltPlugin("read-all", async (ms) => {
+      waits.push(ms);
+      if (waits.length === 1) await gate.promise;
+    });
+    unreadChannels(h, 101);
+    const path = "/read-states/ack-bulk";
+    h.setApiRoute(path, { status: 429, body: { retry_after: 12.5 } });
+    const button = h.serverListButtons[0]!;
+    button.options.onPress();
+    await Bun.sleep(0);
+    button.options.onPress();
+    expect(h.apiCalls).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThanOrEqual(12500);
+    expect(button.patches.at(-1)?.label).toMatch(/^Wait /);
+    h.setApiRoute(path, { status: 204, body: null });
+    gate.resolve();
+    await Bun.sleep(0);
+    expect(h.apiCalls).toHaveLength(3);
+    expect(h.apiCalls[1]).toEqual(h.apiCalls[0]);
+    expect(h.apiCalls.map(call => (call.body as { read_states: unknown[] }).read_states.length))
+      .toEqual([100, 100, 1]);
+    expect(button.patches.at(-1)?.label).toBe("Read All");
+    expect(h.toasts).toEqual([]);
+    h.unload();
+  });
+
+  test("repeated 429s back off and stop before later batches", async () => {
+    const waits: number[] = [];
+    const h = loadBuiltPlugin("read-all", async ms => { waits.push(ms); });
+    unreadChannels(h, 101);
+    h.setApiRoute("/read-states/ack-bulk", { status: 429, body: "non-JSON error" });
+    const button = h.serverListButtons[0]!;
+    button.options.onPress();
+    await Bun.sleep(0);
+    expect(waits).toHaveLength(6);
+    expect(waits.every((ms, i) => ms >= 1000 * 2 ** i)).toBe(true);
+    expect(h.apiCalls).toHaveLength(7);
+    for (const call of h.apiCalls) expect(call).toEqual(h.apiCalls[0]!);
+    expect(h.toasts[0]).toContain("rate limited");
+    expect(button.patches.at(-1)?.label).toBe("Read All");
+    h.unload();
+  });
+
+  test("a deleted notification is skipped and a later HTTP failure stays private", async () => {
+    const h = loadBuiltPlugin("read-all", async () => {});
+    h.db.run("INSERT INTO meta (k, v) VALUES (?, ?)", [
+      "domain.notification_center",
+      JSON.stringify({ items: [{ id: "101", acked: false }, { id: "102", acked: false }] }),
+    ]);
+    const path = "/users/@me/notification-center/items";
+    h.setApiRoute(`${path}/101/ack`, { status: 404, body: null });
+    h.setApiRoute(`${path}/102/ack`, { status: 403, body: "private" });
+    h.serverListButtons[0]!.options.onPress();
+    await Bun.sleep(0);
+    expect(h.apiCalls.map(call => call.path)).toEqual([`${path}/101/ack`, `${path}/102/ack`]);
+    expect(h.toasts).toEqual(["Read All incomplete (HTTP 403)"]);
+    h.unload();
+  });
+
+  test("account switches cancel queued retries", async () => {
+    const gate = Promise.withResolvers<void>();
+    const h = loadBuiltPlugin("read-all", () => gate.promise);
+    unreadChannels(h, 1);
+    h.setApiRoute("/read-states/ack-bulk", { status: 429, body: { retry_after: 0.979 } });
+    h.serverListButtons[0]!.options.onPress();
+    await Bun.sleep(0);
+    h.emitAccountSwitch("99");
+    gate.resolve();
+    await Bun.sleep(0);
+    expect(h.apiCalls).toHaveLength(1);
+    expect(h.toasts).toEqual([]);
+    h.unload();
+  });
+
+  test("long cooldowns survive another press and do not expose the response", async () => {
+    const h = loadBuiltPlugin("read-all");
+    unreadChannels(h, 1);
+    h.setApiRoute("/read-states/ack-bulk", { status: 429, body: { retry_after: 300, message: "private" } });
+    const button = h.serverListButtons[0]!;
+    button.options.onPress();
+    await Bun.sleep(0);
+    button.options.onPress();
+    expect(h.apiCalls).toHaveLength(1);
+    expect(h.toasts).toHaveLength(2);
+    for (const toast of h.toasts) expect(toast).toMatch(/try again in 30[01]s\)?$/);
+    h.unload();
+  });
+
   test("includes mentions, unread messages and badge-only channels even when the access tuple ends in false", async () => {
     const h = loadBuiltPlugin("read-all");
     const guild = "100000000000000031";

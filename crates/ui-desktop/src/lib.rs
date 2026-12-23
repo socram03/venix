@@ -29,7 +29,7 @@ use std::{
 #[cfg(target_os = "linux")] use linux::Host as Os;
 #[cfg(target_os = "macos")] use macos::Host as Os;
 #[cfg(target_os = "macos")] pub use macos::input;
-#[cfg(target_os = "macos")] pub use macos::redraw_windows;
+#[cfg(target_os = "macos")] pub use macos::{mention_badge, redraw_windows};
 #[cfg(windows)] use windows::Host as Os;
 
 /// Self-contained HTML/JS/CSS companion dashboard for Desktop settings,

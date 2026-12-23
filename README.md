@@ -20,7 +20,7 @@ Both launchers auto-update the loader and themselves from `https://socram03.gith
 
 ### 2. Sync plugins & settings
 
-Install the full plugin set (`venix/profile.json`: 17 Venix JS plugins + 11 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
+Install the full plugin set (`venix/profile.json`: 18 Venix JS plugins + 11 official WASM plugins), register the rolling `venix-latest` repository in Sunbird's `repos.json`, and enable auto-updates:
 
 ```sh
 cd venix
@@ -44,6 +44,7 @@ https://github.com/socram03/venix/releases/download/venix-latest/external.json
 | `copy-user-urls` | none | Adds **Copy User URL** to user context menus. |
 | `favorite-emoji-first` | none | Prioritizes configured favorite emojis at the top of `:` autocomplete. |
 | `fix-images-quality` | `gateway`, `discord` | Loads original still images from Discord's CDN by default and requests lossless quality for proxy previews. |
+| `fix-notification-badge` | — | Shows only unread mentions on the macOS Dock or Windows taskbar. DMs require an explicit mention in a cached message. |
 | `force-owner-crown` | `gateway` | Always shows the guild owner crown even when hoisted roles hide it. |
 | `message-link-embeds` | `gateway`, `discord` | Renders linked Discord messages as native GPUI message cards with origin server header, role color, avatar, clan tag, syntax-highlighted codeblocks, and inline images. |
 | `message-logger` | `gateway`, `discord`, `messages` | Vencord-style message logger: keeps deleted messages (Red text or Red overlay + Toggle Deleted Highlight), inline edit history, removed attachments, Edit History viewer, and instant per-message/channel clear without confirmation dialogs. |
@@ -88,6 +89,6 @@ cargo test -p phoenix-runtime -p phoenix-sigs --lib
 
 ## Automated Releases & Upstream Sync
 
-- **[`venix-plugins.yml`](.github/workflows/venix-plugins.yml):** triggers on `venix/**` changes (~15s), validates & builds all 17 JS bundles, and updates the rolling `venix-latest` GitHub Release.
+- **[`venix-plugins.yml`](.github/workflows/venix-plugins.yml):** triggers on `venix/**` changes (~15s), validates & builds all 18 JS bundles, and updates the rolling `venix-latest` GitHub Release.
 - **[`venix-release.yml`](.github/workflows/venix-release.yml):** triggers on Rust/loader/script changes (ignores `venix/**` and `*.md`), compiles native `macos-latest` (`arm64`) + `windows-latest` (`x86_64`), publishes `v<version>` as `latest`, and deploys `https://socram03.github.io/venix/`.
 - **[`upstream-sync.yml`](.github/workflows/upstream-sync.yml):** runs weekly on Mondays, merges `sunbird-tools/sunbird` `main` into `main`, runs Clippy (`-D warnings`) + unit tests, pushes on success, and triggers `venix-release.yml` (or opens an Issue on conflicts/failures).

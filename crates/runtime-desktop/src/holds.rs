@@ -49,6 +49,7 @@ use crate::{
 pub enum Hold {
    HiddenCount(Count),
    CallIdleOff(Timer),
+   MentionBadge,
    AvatarViewer,
    FavoriteMedia,
    StreamQuality,
@@ -92,6 +93,7 @@ impl Hold {
       match self {
          Self::HiddenCount(_) => "request counts",
          Self::CallIdleOff(_) => "call idle timers",
+         Self::MentionBadge => "mentions-only app badge",
          Self::AvatarViewer => "avatar viewer",
          Self::FavoriteMedia => "favorite media",
          Self::StreamQuality => "stream quality",
@@ -211,6 +213,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
       Hold::SpotifyPremium => crate::discord::rewrites_responses(),
+      Hold::MentionBadge => cfg!(any(windows, target_os = "macos")),
       Hold::AvatarViewer => avatar_viewer::ready(),
       #[cfg(x86_desktop)]
       Hold::FavoriteMedia => crate::favorite_media::ready(),
@@ -277,7 +280,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          },
          Hold::Spotify(tweak) => spotify::release(tweak),
          Hold::QuickReactions(_) => reactions_gone = true,
-         Hold::AvatarViewer
+         Hold::MentionBadge
+         | Hold::AvatarViewer
          | Hold::FavoriteMedia
          | Hold::FolderColumn
          | Hold::HorizontalServers(_)
@@ -335,6 +339,8 @@ fn apply(held: &[Held]) {
    idle_timeout::set(held.iter().filter_map(|entry| {
       if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
    }));
+   #[cfg(any(windows, target_os = "macos"))]
+   crate::mention_badge::enable(held.iter().any(|entry| entry.hold == Hold::MentionBadge));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
    crate::rail_row::enable(held.iter().rev().find_map(|entry| {
