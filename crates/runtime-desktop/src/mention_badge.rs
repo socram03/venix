@@ -1,5 +1,5 @@
-//! Keep Discord's internal counters intact. The system icon is also rewritten
-//! by Phoenix on new activity, even when the mention total hasn't changed.
+//! Keep Discord's internal counters intact. Refresh the Windows overlay
+//! periodically for new windows and Explorer restarts.
 #[cfg(windows)] mod taskbar;
 
 use std::{
@@ -41,11 +41,10 @@ pub fn enable(enabled: bool) {
          let count = phoenix_runtime::state()
             .and_then(|state| store::database(&state.files_dir()).ok())
             .and_then(|database| store::unread_mentions(&database).ok());
-         // Keep filtering native Dock writes during cache reads and account
-         // switches. Only releasing the last plugin should restore Discord.
-         #[cfg(target_os = "macos")]
+         // Missing cache data must never release the filter mid-session.
+         // Only dropping the last plugin hold gives the icon back to Discord.
          let count = Some(count.unwrap_or_default());
-         if count != shown || (cfg!(windows) && count.is_some()) {
+         if cfg!(windows) || count != shown {
             display(count);
             shown = count;
          }
