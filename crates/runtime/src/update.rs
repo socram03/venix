@@ -390,6 +390,7 @@ impl Site {
          site.plugins = upstream.plugins;
          site.wasm_plugins = upstream.wasm_plugins;
          site.plugin_versions = upstream.plugin_versions;
+         site.min_discord = upstream.min_discord;
       }
       site.registry = crate::plugin_registry::fetch();
       Ok(site)
@@ -730,9 +731,13 @@ pub fn install_item(item: &Listed) -> Result<crate::installer::Installed, crate:
 /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
 #[must_use]
 pub fn outdated(min_sunbird: &str) -> bool {
+   outdated_for(VERSION, min_sunbird)
+}
+
+fn outdated_for(loader: &str, min_sunbird: &str) -> bool {
    // An unversioned build (`0`, as Nix checks build) comes from this tree's
    // own source, which has whatever a plugin beside it needs.
-   VERSION != "0" && min_sunbird > VERSION
+   loader != "0" && min_sunbird > loader
 }
 
 /// Whether a plugin that needs Discord's source from day `min_discord` on is
@@ -791,15 +796,15 @@ fn query() -> Result<Option<Update>, String> {
    // the newest loader's.
    let updates = loader_updates();
    let channel = channel();
-   // A development build is never offered the site's loader, but the site's
-   // plugins may need it, so each changed one is checked for what it declares.
-   let screen = updates.development() && wanted(&site.loader, VERSION, channel);
    let loader = (kept.is_none() && offered(&site.loader, VERSION, channel, &updates))
       .then(|| site.loader.clone());
    // Plugins come along with an in-app loader update, so one tap brings both.
    // Elsewhere the site's plugins would run on this older loader, so they wait
    // for the new one.
    let plugins_wait = kept.is_some() || (loader.is_some() && !updates.in_app());
+   // The upstream plugin archive can be ahead of either Venix channel.
+   // Staged plugins run on the offered loader, all others on the current one.
+   let target = loader.as_deref().unwrap_or(VERSION);
    KEPT
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -845,9 +850,6 @@ fn query() -> Result<Option<Update>, String> {
       ) else {
          continue;
       };
-      if screen && needs_newer_loader(&plugin.name, component, crc) {
-         continue;
-      }
       if let Some(min) = site.min_discord.get(&plugin.name)
          && discord_outdated(min)
       {
@@ -857,13 +859,16 @@ fn query() -> Result<Option<Update>, String> {
          );
          continue;
       }
+      if !archive_compatible(&plugin.name, component, crc, target) {
+         continue;
+      }
       if component {
          wasm.insert(plugin.name.clone());
       }
       plugin_crcs.insert(plugin.name.clone(), crc);
       plugins.push(plugin.name);
    }
-   for newer in crate::repos::updates(&from_repos) {
+   for newer in crate::repos::updates(&from_repos, target) {
       if newer.wasm {
          wasm.insert(newer.name.clone());
       }
@@ -908,30 +913,32 @@ pub(crate) fn newer_version(listed: &str, running: &str) -> Option<bool> {
    Some(listed.cmp_precedence(&running).is_gt())
 }
 
-/// Whether the site's copy of plugin `name` declares a `min-sunbird` newer
-/// than this loader. One that can't be read counts as needing it.
-fn needs_newer_loader(name: &str, wasm: bool, crc: u32) -> bool {
+/// Only changed archive entries need a download. Unlike the registry, the
+/// archive index does not list the minimum loader required by each plugin.
+fn archive_compatible(name: &str, wasm: bool, crc: u32, target: &str) -> bool {
    let declared = if wasm {
-      download_component(name, Some(crc)).map(|bytes| crate::wasm::min_sunbird(&bytes))
+      download_component(name, Some(crc)).map(|bytes| crate::wasm::update_versions(&bytes).1)
    } else {
       download_plugin(name, Some(crc))
          .map(|source| crate::Header::from(source.as_str()).min_sunbird)
    };
    match declared {
-      Ok(min) => {
-         let newer = min.as_deref().is_some_and(outdated);
-         if newer {
-            log::info!(
-               "{name}'s update needs Sunbird {min:?}, held back on this development build"
-            );
-         }
-         newer
-      },
+      Ok(min) => supports_loader(name, min.as_deref(), target),
       Err(err) => {
-         log::info!("{name}'s update: {err}, held back on this development build");
-         true
+         log::info!("{name}'s update: {err}, held back");
+         false
       },
    }
+}
+
+pub(crate) fn supports_loader(name: &str, minimum: Option<&str>, target: &str) -> bool {
+   if let Some(min) = minimum
+      && outdated_for(target, min)
+   {
+      log::info!("{name}'s update needs Sunbird {min}, held back on {target}");
+      return false;
+   }
+   true
 }
 
 /// Asks the site on this thread, for callers that act on the answer right
@@ -1721,6 +1728,18 @@ mod tests {
       assert_eq!(site.launcher_crcs.get("sunbird-linux.sh"), Some(&42));
       let old = serde_json::from_str::<Site>(r#"{"loader": "1", "plugins": {}}"#).unwrap();
       assert!(old.launcher_crcs.is_empty() && old.loader_crcs.is_empty());
+   }
+
+   #[test]
+   fn plugin_minimum_applies_to_the_loader_that_will_run_it() {
+      let minimum = Some("2026.12.24.1500");
+      let current = "2026.12.23.1543-20ef488";
+      let plugin = "show-timeout-duration";
+      assert!(!supports_loader(plugin, minimum, current));
+      assert!(supports_loader(plugin, minimum, "2026.12.24.1500"));
+      assert!(supports_loader(plugin, minimum, "2026.12.25.0900-abc-pre.31"));
+      assert!(supports_loader(plugin, None, current));
+      assert!(supports_loader(plugin, minimum, "0"));
    }
 
    #[test]

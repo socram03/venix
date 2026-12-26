@@ -1577,9 +1577,9 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
    Ok(manifest)
 }
 
-/// The `min-sunbird` component `bytes` declare.
-pub(crate) fn min_sunbird(bytes: &[u8]) -> Option<String> {
-   manifest(bytes)?.min_sunbird
+/// The plugin version and the loader it needs, from the same manifest.
+pub(crate) fn update_versions(bytes: &[u8]) -> (Option<String>, Option<String>) {
+   manifest(bytes).map_or_else(Default::default, |m| (m.version, m.min_sunbird))
 }
 
 /// Reads the `sunbird:manifest` custom section, which the core module carries
@@ -1618,6 +1618,14 @@ mod platform_tests {
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
       bytes
+   }
+
+   #[test]
+   fn update_reads_the_required_loader_from_the_component() {
+      let bytes = component(r#"{"version":"0.3.0","min-sunbird":"2026.12.24.1500"}"#);
+      let (version, minimum) = update_versions(&bytes);
+      assert_eq!(version.as_deref(), Some("0.3.0"));
+      assert_eq!(minimum.as_deref(), Some("2026.12.24.1500"));
    }
 
    #[test]

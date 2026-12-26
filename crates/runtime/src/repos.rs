@@ -566,7 +566,7 @@ pub(crate) struct Newer {
 /// What the repositories in `installed` (plugin, repository) list newer than
 /// the running copies. A repository the user removed, or that does not
 /// answer, offers nothing.
-pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
+pub(crate) fn updates(installed: &[(String, String)], target: &str) -> Vec<Newer> {
    let added = with_repos(|repos| {
       repos
          .iter()
@@ -610,13 +610,18 @@ pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
          if crate::code_crc(name).is_none_or(|running| running == crc) {
             continue;
          }
-         let listed = if bytes.starts_with(crate::WASM_MAGIC) {
-            crate::wasm::version_of(&bytes)
+         let (listed, minimum) = if bytes.starts_with(crate::WASM_MAGIC) {
+            crate::wasm::update_versions(&bytes)
          } else {
-            std::str::from_utf8(&bytes)
-               .ok()
-               .and_then(|source| crate::Header::from(source).version)
+            let Ok(source) = std::str::from_utf8(&bytes) else {
+               continue;
+            };
+            let header = crate::Header::from(source);
+            (header.version, header.min_sunbird)
          };
+         if !crate::update::supports_loader(name, minimum.as_deref(), target) {
+            continue;
+         }
          let running = crate::plugins()
             .into_iter()
             .find(|plugin| plugin.name == name)
