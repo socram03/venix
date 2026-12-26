@@ -183,7 +183,7 @@ unsafe extern "system" fn apply(hwnd: HWND, data: LPARAM) -> BOOL {
    BOOL(1)
 }
 
-/// Bottom-up BGRA and a 1-bit transparency mask, with 9+ for larger counts.
+/// Top-down BGRA pixels and matching 1-bit mask for `CreateIcon`.
 fn raster(count: u32) -> ([u8; 32], [u32; 256]) {
    const DIGITS: [[u8; 5]; 10] = [
       [0, 0, 0, 0, 0],
@@ -202,7 +202,7 @@ fn raster(count: u32) -> ([u8; 32], [u32; 256]) {
    let mut mask = [0xFF; 32];
    let mut pixels = [0; 256];
    for (i, pixel) in pixels.iter_mut().enumerate() {
-      let (x, y) = (i % 16, 15 - i / 16);
+      let (x, y) = (i % 16, i / 16);
       if x.abs_diff(7) * x.abs_diff(8) + y.abs_diff(7) * y.abs_diff(8) > 56 {
          continue;
       }
@@ -219,4 +219,24 @@ fn raster(count: u32) -> ([u8; 32], [u32; 256]) {
       };
    }
    (mask, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::raster;
+
+   #[test]
+   fn one_has_its_wide_base_at_the_bottom_of_the_taskbar_icon() {
+      let (mask, pixels) = raster(1);
+      let white = |row: usize| {
+         pixels[row * 16..row * 16 + 16]
+            .iter()
+            .filter(|&&p| p == u32::MAX)
+            .count()
+      };
+      assert_eq!([3, 5, 7, 9, 11].map(white), [2, 4, 2, 2, 6]);
+      for (i, pixel) in pixels.iter().enumerate() {
+         assert_eq!(mask[i / 8] & (0x80 >> (i % 8)) != 0, *pixel == 0);
+      }
+   }
 }
