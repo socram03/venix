@@ -70,7 +70,7 @@ const SELECT_REMS: f32 = 10.0;
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // The search locator reads the front page's original entry. Resolve it
    // before the front page hook rewrites that entry in the live image.
-   let search = crate::located::get("gif_picker::gif_search", || gif_picker::gif_search(ix));
+   let search = crate::located::GIF_SEARCH.get(ix);
    hook_front_page(image, ix);
    let found = match crate::located::get("gif_picker::gif_picker", || gif_picker::gif_picker(ix)) {
       Ok(found) => found,

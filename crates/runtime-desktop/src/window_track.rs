@@ -37,9 +37,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       log::warn!("window: no div interactivity in this build, the window's size stays unknown");
       return;
    }
-   match crate::located::get("scroll::mouse_move", || {
-      phoenix_sigs::locate::scroll::mouse_move(ix)
-   }) {
+   match crate::located::MOUSE_MOVE.get(ix) {
       Ok(moves) => {
          let _ = MOVES.set(moves);
       },

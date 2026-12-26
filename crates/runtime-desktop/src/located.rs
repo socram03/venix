@@ -234,18 +234,31 @@ impl<'img> Deref for LazyIndex<'img> {
 /// A locator that its call sites and [`prefetch`] share, so both save one
 /// result under one name.
 pub struct Locator<T> {
-   name:   &'static str,
-   locate: fn(&LazyIndex<'_>) -> Found<T>,
+   name:    &'static str,
+   locate:  fn(&LazyIndex<'_>) -> Found<T>,
+   running: Mutex<()>,
 }
 
 impl<T: Serialize + DeserializeOwned> Locator<T> {
    const fn new(name: &'static str, locate: fn(&LazyIndex<'_>) -> Found<T>) -> Self {
-      Self { name, locate }
+      Self {
+         name,
+         locate,
+         running: Mutex::new(()),
+      }
    }
 
    /// [`get`] for this locator.
    pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
-      get(self.name, || (self.locate)(ix))
+      self.get_with(|| (self.locate)(ix))
+   }
+
+   /// Reuse a prefetched result when the caller already has its inputs.
+   pub fn get_with(&self, locate: impl FnOnce() -> Found<T>) -> Found<T> {
+      // A dependency can also be in the work queue. Check the cache after
+      // its other caller has saved the result. Dependencies must be acyclic.
+      let _guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+      get(self.name, locate)
    }
 }
 
@@ -496,6 +509,28 @@ pub static GIF_MENU: Locator<GifMenu> =
    Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
 pub static GIF_ITEM: Locator<GifItem> =
    Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+pub static GIF_SEARCH: Locator<locate::gif_picker::GifSearch> =
+   Locator::new("gif_picker::gif_search", |ix| {
+      locate::gif_picker::gif_search(ix)
+   });
+pub static SCROLL_HANDLE: Locator<locate::scroll::ScrollHandle> =
+   Locator::new("scroll::scroll_handle", |ix| {
+      locate::scroll::scroll_handle(ix)
+   });
+pub static MOUSE_MOVE: Locator<locate::scroll::MouseMove> =
+   Locator::new("scroll::mouse_move", |ix| locate::scroll::mouse_move(ix));
+pub static HTTP_TRANSPORT: Locator<locate::http::HttpTransport> =
+   Locator::new("http::http_transport", |ix| {
+      locate::http::http_transport(ix)
+   });
+pub static PLUGIN_REQUESTS: Locator<locate::http::PluginRequests> =
+   Locator::new("http::plugin_requests", |ix| {
+      locate::http::plugin_requests(ix, &HTTP_TRANSPORT.get(ix)?)
+   });
+pub static DISPATCH_OBSERVERS: Locator<locate::gateway::DispatchObservers> =
+   Locator::new("gateway::dispatch_observers", |ix| {
+      locate::gateway::dispatch_observers(ix)
+   });
 pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
@@ -608,6 +643,26 @@ pub static DM_LIST: Locator<locate::dm_list::DmList> =
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
       &ACCESS_GATE,
+      // Start the longest independent Windows scans first. Otherwise they
+      // run serially during installation, after the worker pool has joined.
+      #[cfg(windows)]
+      &PLUGIN_REQUESTS,
+      #[cfg(windows)]
+      &GIF_SEARCH,
+      #[cfg(windows)]
+      &ELEMENT_LAYOUT,
+      #[cfg(windows)]
+      &ELEMENT_NODES,
+      #[cfg(windows)]
+      &ELEMENT_SVG,
+      #[cfg(windows)]
+      &SCROLL_HANDLE,
+      #[cfg(windows)]
+      &MOUSE_MOVE,
+      #[cfg(windows)]
+      &FOLDER_AREA,
+      #[cfg(windows)]
+      &DISPATCH_OBSERVERS,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
       &TEXT_FIELDS,
@@ -872,4 +927,41 @@ fn fnv(bytes: &[u8]) -> u64 {
    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn workers_share_a_dependency_even_when_it_misses() {
+      let dependency = Locator::<usize>::new("test::dependency", |_| unreachable!());
+      let start = std::sync::Barrier::new(8);
+      *cache() = Some(Cache {
+         path:    PathBuf::new(),
+         saved:   Saved {
+            key:     String::new(),
+            base:    0,
+            end:     0,
+            results: Map::new(),
+         },
+         changed: false,
+         reused:  0,
+         found:   0,
+      });
+      thread::scope(|scope| {
+         for _ in 0..8 {
+            scope.spawn(|| {
+               start.wait();
+               let result = dependency.get_with(|| {
+                  thread::yield_now();
+                  Err("missing".to_owned())
+               });
+               assert_eq!(result.unwrap_err(), "missing");
+            });
+         }
+      });
+      let saved = cache().take().unwrap();
+      assert_eq!((saved.found, saved.reused), (1, 7));
+   }
 }

@@ -48,9 +48,7 @@ struct Edges {
 static EDGES: OnceLock<Edges> = OnceLock::new();
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("scroll::mouse_move", || {
-      phoenix_sigs::locate::scroll::mouse_move(ix)
-   }) {
+   match crate::located::MOUSE_MOVE.get(ix) {
       Ok(moves) => {
          if let Some(left) = moves.left {
             let _ = EDGES.set(Edges { moves, left });

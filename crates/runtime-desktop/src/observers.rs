@@ -28,10 +28,7 @@ use phoenix_runtime::gateway::{
    ObserverAction,
    observer_action,
 };
-use phoenix_sigs::locate::gateway::{
-   self,
-   ON_DISPATCH_SLOT,
-};
+use phoenix_sigs::locate::gateway::ON_DISPATCH_SLOT;
 
 use crate::located::LazyIndex;
 
@@ -74,9 +71,7 @@ struct Observers {
 }
 
 pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
-   let found = match crate::located::get("gateway::dispatch_observers", || {
-      gateway::dispatch_observers(ix)
-   }) {
+   let found = match crate::located::DISPATCH_OBSERVERS.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("dispatch observers: {err}");

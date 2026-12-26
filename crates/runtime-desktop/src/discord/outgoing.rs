@@ -288,7 +288,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>, found: &http::HttpTransport) 
          installed.host_alloc.is_some() || crate::gpui::alloc_or_oom_addr().is_some()
       });
       let dealloc = dealloc.ok_or("Discord's allocator is not located")?;
-      let plugin = crate::located::get("http::plugin_requests", || http::plugin_requests(ix, found))?;
+      let plugin = crate::located::PLUGIN_REQUESTS.get_with(|| http::plugin_requests(ix, found))?;
       // SAFETY: the located functions take and return what the types say, in Rust's ABI on every
       // desktop target.
       let (try_current, try_set_current, response_drop) = unsafe {

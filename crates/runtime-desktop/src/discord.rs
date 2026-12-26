@@ -496,7 +496,7 @@ pub fn rewrites_responses() -> bool {
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("http::http_transport", || http::http_transport(ix));
+   let found = crate::located::HTTP_TRANSPORT.get(ix);
    let mut found = match found {
       Ok(found) => found,
       Err(err) => {

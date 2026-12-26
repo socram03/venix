@@ -30,9 +30,7 @@ type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
 static LAYOUT: OnceLock<ScrollHandle> = OnceLock::new();
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("scroll::scroll_handle", || {
-      phoenix_sigs::locate::scroll::scroll_handle(ix)
-   }) {
+   match crate::located::SCROLL_HANDLE.get(ix) {
       Ok(layout) => {
          let _ = LAYOUT.set(layout);
       },

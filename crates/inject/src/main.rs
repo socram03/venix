@@ -1186,6 +1186,14 @@ mod windows {
       args.next_if(|arg| arg == "--");
       let args: Vec<OsString> = args.collect();
 
+      // Shell links can point at slow or unavailable drives. Let Discord
+      // start (or come forward) before asking the shell to read them.
+      let route_shortcuts = || {
+         if explicit.is_none() && saved_app(&home).as_ref() == Some(&app) {
+            let _ = crate::shortcuts::route(&app, &launcher);
+         }
+      };
+
       // A second Discord hands off to the running one and exits, so Sunbird
       // would never run in the Discord the user sees.
       let open = running(&exe, false);
@@ -1210,6 +1218,7 @@ mod windows {
             if with_sunbird {
                Command::new(&exe).args(&args).current_dir(&app).spawn()?;
             }
+            route_shortcuts();
             return Ok(());
          }
       }
@@ -1223,7 +1232,9 @@ mod windows {
       launch(&exe, &app, &dll, &args).context(
          "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
           again.",
-      )
+      )?;
+      route_shortcuts();
+      Ok(())
    }
 
    /// `--install-discord`: installs the build the user picks in place of the
@@ -1561,11 +1572,6 @@ mod windows {
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
          let _ = crate::shortcuts::sync(app, &launcher, false);
-      }
-      // Discord's own shortcuts start it at the access gate while this fails.
-      // Routed shortcuts start the saved install, so only its are routed.
-      if saved_app(home).as_deref() == Some(app) {
-         let _ = crate::shortcuts::route(app, &launcher);
       }
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local, app);
