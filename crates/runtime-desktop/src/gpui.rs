@@ -824,10 +824,10 @@ fn show_install_error_toast(title: &str) {
    }
 }
 
-/// Turns every plugin this platform can run on or off.
-fn set_all_plugins(on: bool) {
+/// Applies the action to the plugins visible when the button was drawn.
+fn set_plugins(names: &[String], on: bool) {
    for plugin in phoenix_runtime::plugins() {
-      if plugin.state.supported() && plugin.state.is_on() != on {
+      if names.contains(&plugin.name) && plugin.state.supported() && plugin.state.is_on() != on {
          phoenix_runtime::set_enabled(&plugin.name, on);
       }
    }
@@ -857,7 +857,8 @@ enum Action {
    SetPrerelease,
    ChannelStep(ChannelStep),
    ReloadAll,
-   SetAllPlugins(bool),
+   /// Enable All or Disable All, with the names of the plugins listed.
+   SetPlugins(Arc<[String]>, bool),
    OpenDevTools,
    JoinServer,
    CheckUpdates,
@@ -1099,7 +1100,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             crate::settings::refresh();
          },
          Action::ReloadAll => phoenix_runtime::reload_all(),
-         Action::SetAllPlugins(on) => set_all_plugins(on),
+         Action::SetPlugins(names, on) => set_plugins(&names, on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
             if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
@@ -1109,7 +1110,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
          Action::ChannelStep(ChannelStep::Cancel) => crate::channel_gate::cancel(),
          Action::CheckUpdates => update::check_now(),
-         Action::ApplyUpdates => update::apply(),
+         Action::ApplyUpdates => {
+            crate::notices::dismiss_update();
+            update::apply();
+         },
          Action::RestartSunbird => crate::restart_after_update(),
          // Restarting exits the process, so it runs off Discord's UI thread.
          Action::RestartWithoutPlugins => {

@@ -382,7 +382,7 @@ pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<G
       let session = tap.session.upgrade()?;
       let root = lease.root();
       session
-         .blocking(async |accessor, exports| {
+         .blocking("double tap", async |accessor, exports| {
             let Some(handler) = exports.ui.as_ref() else {
                return Ok(None);
             };
@@ -457,7 +457,7 @@ pub fn voice_join(channel: u64) -> bool {
          continue;
       };
       let allowed = session
-         .blocking(async |accessor, exports| {
+         .blocking("voice join", async |accessor, exports| {
             let Some(handler) = exports.voice.as_ref() else {
                return Ok(true);
             };
@@ -553,7 +553,7 @@ pub fn clicked(message: &str) -> bool {
          continue;
       };
       let root = lease.root();
-      let took = session.blocking(async |accessor, exports| {
+      let took = session.blocking("message click", async |accessor, exports| {
          let Some(handler) = exports.click.as_ref() else {
             return Ok(false);
          };
@@ -631,7 +631,7 @@ pub fn asked(id: u64, message: &str) -> Option<bool> {
    let (session, tag) = registered(id)?;
    let lease = lease_of(message);
    let root = lease.root();
-   let shown = session.blocking(async |accessor, exports| {
+   let shown = session.blocking("message action visibility", async |accessor, exports| {
       let Some(handler) = exports.ui.as_ref() else {
          return Ok(false);
       };
@@ -668,7 +668,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
 pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
    let (session, tag) = registered(id)?;
    let target = to_wit(target)?;
-   session.blocking(async |accessor, exports| {
+   session.blocking("menu action visibility", async |accessor, exports| {
       let Some(handler) = exports.menu.as_ref() else {
          return Ok(false);
       };
@@ -682,7 +682,7 @@ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
 pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceSpec>> {
    let (session, tag) = registered(id)?;
    let target = to_wit(target)?;
-   let rows = session.blocking(async |accessor, exports| {
+   let rows = session.blocking("menu children", async |accessor, exports| {
       let Some(handler) = exports.menu.as_ref() else {
          return Ok(Vec::new());
       };

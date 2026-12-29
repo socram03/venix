@@ -549,22 +549,38 @@ fn resolver() -> &'static mpsc::Sender<u64> {
    })
 }
 
-/// Messages whose header rendered while `message-header` decorators were on,
-/// so their decorations draw there and not under the content.
-static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
-   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+std::thread_local! {
+   /// Whether the row this thread renders drew its header while
+   /// `message-header` decorators were on, so their decorations draw there and
+   /// not under the content. A message can lose its header later, when older
+   /// ones by its author load above it.
+   static WITH_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope the header flag to one render, including its decorations. A nested
+/// render must restore the parent row's flag when it finishes.
+#[must_use]
+pub fn begin_row() -> impl Drop {
+   struct Row(bool);
+
+   impl Drop for Row {
+      fn drop(&mut self) {
+         WITH_HEADER.set(self.0);
+      }
+   }
+
+   Row(WITH_HEADER.replace(false))
+}
 
 /// Whether anything draws in message headers.
 fn active() -> bool {
    HEADERS.active() || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
 }
 
-/// Whether `message_id`'s header rendered, which takes its `message-header`
-/// decorations.
-pub fn has_header(message_id: u64) -> bool {
-   WITH_HEADER
-      .read()
-      .is_ok_and(|seen| seen.contains_key(message_id))
+/// Whether the row this thread renders drew its header, which takes its
+/// `message-header` decorations.
+pub fn has_header() -> bool {
+   WITH_HEADER.get()
 }
 
 /// What the header decorations drew for `message_id`'s author, then what
@@ -582,11 +598,7 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
       Vec::new()
    };
    if phoenix_runtime::wasm_decorates(Decoration::MessageHeader) {
-      if !has_header(message_id)
-         && let Ok(mut seen) = WITH_HEADER.write()
-      {
-         seen.insert(message_id, ());
-      }
+      WITH_HEADER.set(true);
       drawn.extend(accessories::header_items(message_id));
    }
    drawn
@@ -1257,6 +1269,22 @@ pub mod arm64 {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_nested_row_and_a_later_redraw_have_independent_headers() {
+      {
+         let _parent = begin_row();
+         WITH_HEADER.set(true);
+         {
+            let _nested = begin_row();
+            assert!(!has_header());
+         }
+         assert!(has_header());
+      }
+      assert!(!has_header());
+      let _redraw = begin_row();
+      assert!(!has_header());
+   }
 
    #[test]
    fn smol_str_inlines_short_text_and_borrows_long_text() {

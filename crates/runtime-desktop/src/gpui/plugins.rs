@@ -2,6 +2,8 @@
 //! style grouped list where clicking a row's text opens its settings modal and
 //! the right-hand switch stays an independent sibling.
 
+use std::sync::Arc;
+
 use phoenix_runtime::PluginInfo;
 
 use super::{
@@ -82,12 +84,13 @@ pub(super) fn render_tab(
       root = b.push_div(root, manage_drawer(b));
    }
 
-   let rows: Vec<RawDiv> = plugins
-      .iter()
-      .filter(|plugin| {
-         ui.filter.keeps(plugin)
-            && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
-      })
+   let listed = listed_plugins(plugins, ui.filter, &query);
+   let bulk = (!listed.is_empty()).then(|| {
+      let names = listed.iter().map(|plugin| plugin.name.clone()).collect();
+      bulk_actions(b, names)
+   });
+   let rows = listed
+      .into_iter()
       .map(|plugin| plugin_row(b, plugin))
       .collect();
    let (empty_title, empty_body) = if plugins.is_empty() {
@@ -95,15 +98,29 @@ pub(super) fn render_tab(
    } else {
       ("No matching plugins", "Try clearing your search or filter.")
    };
-   let bulk = (!plugins.is_empty()).then(|| bulk_actions(b));
    b.push_div(
       root,
       page::grouped_list(b, "Installed", rows, empty_title, empty_body, bulk),
    )
 }
 
+/// Rows and bulk actions share the same snapshot, including the search query.
+fn listed_plugins<'a>(
+   plugins: &'a [PluginInfo],
+   filter: PluginFilter,
+   query: &str,
+) -> Vec<&'a PluginInfo> {
+   plugins
+      .iter()
+      .filter(|plugin| {
+         filter.keeps(plugin)
+            && matches_query(&plugin.name, plugin.header.description.as_deref(), query)
+      })
+      .collect()
+}
+
 /// Neutral Secondary bulk controls beside the installed plugin count.
-fn bulk_actions(b: &Builder) -> RawDiv {
+fn bulk_actions(b: &Builder, names: Arc<[String]>) -> RawDiv {
    let mut actions = b.h_row(chrome::SPACE_SM, false);
    actions = b.push_button(
       actions,
@@ -111,7 +128,7 @@ fn bulk_actions(b: &Builder) -> RawDiv {
       "Enable All",
       BtnVariant::Secondary,
       BtnSize::Small,
-      Action::SetAllPlugins(true),
+      Action::SetPlugins(Arc::clone(&names), true),
    );
    b.push_button(
       actions,
@@ -119,7 +136,7 @@ fn bulk_actions(b: &Builder) -> RawDiv {
       "Disable All",
       BtnVariant::Secondary,
       BtnSize::Small,
-      Action::SetAllPlugins(false),
+      Action::SetPlugins(names, false),
    )
 }
 
@@ -288,4 +305,27 @@ fn plugin_row(b: &Builder, plugin: &PluginInfo) -> RawDiv {
       );
    }
    page::list_row(b, body, controls, Some(Action::OpenPlugin(plugin.name.clone())))
+}
+
+#[test]
+fn bulk_selection_respects_both_search_and_state() {
+   let plugin = |name: &str, state| {
+      PluginInfo {
+         name: name.to_owned(),
+         state,
+         installed: true,
+         header: phoenix_runtime::Header::default(),
+         settings: vec![],
+         permissions: vec![],
+      }
+   };
+   let plugins = [
+      plugin("read-all", phoenix_runtime::PluginState::On),
+      plugin("read-later", phoenix_runtime::PluginState::Off),
+      plugin("voice-indicator", phoenix_runtime::PluginState::On),
+   ];
+   let listed = listed_plugins(&plugins, PluginFilter::Enabled, "read");
+   assert_eq!(listed.len(), 1);
+   assert_eq!(listed[0].name, "read-all");
+   assert!(listed_plugins(&plugins, PluginFilter::Disabled, "voice").is_empty());
 }
