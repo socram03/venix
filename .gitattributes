@@ -6,11 +6,3 @@ web/plugins/frida-* linguist-vendored
 docs/phoenix-* linguist-generated
 *.lock linguist-generated
 scripts/microcord/*.sh text eol=lf
-
-# Venix-owned docs, templates, and review config kept on weekly upstream merges.
-README.md merge=ours
-CONTRIBUTING.md merge=ours
-AGENTS.md merge=ours
-.coderabbit.yaml merge=ours
-.github/pull_request_template.md merge=ours
-.github/ISSUE_TEMPLATE/** merge=ours

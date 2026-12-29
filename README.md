@@ -4,7 +4,7 @@
 
 Self-hosted [Sunbird](https://github.com/sunbird-tools/sunbird) fork and Vencord-inspired plugin suite for Discord's native Rust client (**Phoenix**) on macOS (`arm64`) and Windows (`x86_64`).
 
-This monorepo keeps Sunbird at the root (for clean `git merge upstream/main` syncs) and all Venix TypeScript plugins, tests, and sync tooling under [`venix/`](venix/).
+Venix keeps Discord's native interface and focuses on reliability, privacy and everyday shortcuts. The desktop runtime lives in `crates/`. The [Venix plugins](venix/) add features such as Read All, Quick Reply and a mentions-only badge. The [default profile](venix/profile.json) defines what gets installed.
 
 ## Install
 
@@ -16,7 +16,7 @@ This monorepo keeps Sunbird at the root (for clean `git merge upstream/main` syn
   ```
 - **Windows (`x86_64`):** download and run [`sunbird-windows-x86_64.exe`](https://github.com/socram03/venix/releases/latest/download/sunbird-windows-x86_64.exe).
 
-Both launchers auto-update the loader and themselves from `https://socram03.github.io/venix/` and GitHub Releases (`latest`), while keeping official upstream `.wasm` plugins (`assets.sunbird.tools` / `plugins.sunbird.tools`) and Discord build pins (`update.sunbird.tools/discord.json`) synced from upstream Sunbird.
+Both launchers get loader and launcher updates from Venix. Each channel publishes its tested Discord builds from [the fork's build pins](web/discord.json). Official Sunbird plugins remain available through the upstream catalog.
 
 ### 2. Sync plugins & settings
 
@@ -87,8 +87,8 @@ cargo clippy -p phoenix-loader -p phoenix-runtime -p phoenix-runtime-desktop -p 
 cargo test -p phoenix-runtime -p phoenix-sigs --lib
 ```
 
-## Automated Releases & Upstream Sync
+## Releases and Sunbird review
 
 - **[`venix-plugins.yml`](.github/workflows/venix-plugins.yml):** triggers on `venix/**` changes (~15s), validates & builds all 18 JS bundles, and updates the rolling `venix-latest` GitHub Release.
 - **[`venix-release.yml`](.github/workflows/venix-release.yml):** triggers on Rust/loader/script changes (ignores `venix/**` and `*.md`), compiles native `macos-latest` (`arm64`) + `windows-latest` (`x86_64`), publishes `v<version>` as `latest`, and deploys `https://socram03.github.io/venix/`.
-- **[`upstream-sync.yml`](.github/workflows/upstream-sync.yml):** runs weekly on Mondays, merges `sunbird-tools/sunbird` `main` into `main`, runs Clippy (`-D warnings`) + unit tests, pushes on success, and triggers `venix-release.yml` (or opens an Issue on conflicts/failures).
+- **[Sunbird review](.github/workflows/upstream-sync.yml)** lists upstream desktop changes in the Actions summary every Monday. Maintainers [select individual fixes](CONTRIBUTING.md#reviewing-sunbird-changes) for Venix.

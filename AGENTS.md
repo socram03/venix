@@ -102,4 +102,4 @@ sh scripts/dev-macos.sh logs
 
 - **`.github/workflows/venix-plugins.yml`:** triggers on `venix/**`, builds & tests all JS plugins, updates the rolling `venix-latest` GitHub Release.
 - **`.github/workflows/venix-release.yml`:** triggers on Rust/loader/script changes (ignores `venix/**` and `*.md`), builds native `macos-latest` (`arm64`) and `windows-latest` (`x86_64`), publishes the latest GitHub Release, and deploys `https://socram03.github.io/venix/`.
-- **`.github/workflows/upstream-sync.yml`:** weekly Monday merge from `sunbird-tools/sunbird` `main`; preserves Venix-owned docs, templates, and workflows (`merge=ours`) while pulling upstream Rust updates and running Clippy + unit tests.
+- **`.github/workflows/upstream-sync.yml`:** read-only Monday report on Sunbird desktop changes. Follow [the selection criteria](CONTRIBUTING.md#reviewing-sunbird-changes) and port individual fixes for existing Venix behavior. Never merge upstream wholesale.

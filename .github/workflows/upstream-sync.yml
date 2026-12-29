@@ -1,117 +1,48 @@
-name: Upstream Sync
+name: Sunbird review
 
 on:
   schedule:
     - cron: "0 8 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  actions: write
-  issues: write
-
-concurrency:
-  group: upstream-sync
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  sync:
+  review:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: venix-upstream-sync
-
-      - name: Fetch upstream and attempt merge
-        id: sync
+      - name: List desktop changes since the last review
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Advance only after reviewing the range, including changes we skip.
+          REVIEWED_THROUGH: fa80e362aee6b04b33ec828a812b74e6afa302d8
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config merge.ours.driver true
-          git remote add upstream https://github.com/sunbird-tools/sunbird.git
-          git fetch upstream main
-
-          ahead=$(git rev-list --count HEAD..upstream/main)
-          echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
-          if [ "$ahead" = "0" ]; then
-            echo "Already up to date with upstream/main."
-            echo "status=up-to-date" >> "$GITHUB_OUTPUT"
-            exit 0
+          upstream=https://github.com/sunbird-tools/sunbird
+          export GIT_DIR="$RUNNER_TEMP/sunbird.git"
+          git init --quiet --bare "$GIT_DIR"
+          git fetch --quiet --no-tags --filter=blob:none "$upstream.git" refs/heads/main
+          head=$(git rev-parse FETCH_HEAD)
+          if ! git merge-base --is-ancestor "$REVIEWED_THROUGH" "$head"; then
+            echo "::error::The review checkpoint is missing from Sunbird main. Check its history before advancing."
+            exit 1
           fi
 
-          if ! git merge --no-edit upstream/main > merge.log 2>&1; then
-            # Keep upstream-only Sunbird workflows removed even if upstream edits them.
-            for removed in .github/workflows/check.yml .github/workflows/deploy-site.yml .github/workflows/discord.yml; do
-              if git ls-files -u -- "$removed" | grep -q .; then
-                git rm -f "$removed" >> merge.log 2>&1 || true
-              fi
-            done
-            git diff --name-only --diff-filter=U > conflicts.txt
-            if [ -s conflicts.txt ]; then
-              git merge --abort || true
-              echo "status=conflict" >> "$GITHUB_OUTPUT"
-              exit 0
+          range="$REVIEWED_THROUGH..$head"
+          paths=(crates/{runtime,runtime-desktop,ui-desktop,loader,inject,hook,sigs,sigscan}
+                 scripts/sunbird-macos.sh web/discord.json)
+          total=$(git rev-list --count "$range")
+          desktop=$(git rev-list --count "$range" -- "${paths[@]}")
+          {
+            echo "## Sunbird desktop review"
+            echo
+            echo "$desktop of $total commits touched the desktop runtime, launchers, locators or Discord pins."
+            echo
+            echo "[All changes]($upstream/compare/$REVIEWED_THROUGH...$head) · Reviewed through \`$REVIEWED_THROUGH\` · Current head \`$head\`"
+            if (( desktop > 0 )); then
+              echo
+              echo "Review fixes for existing Venix behavior first. The list shows up to 200 desktop commits, newest first."
+              echo
+              git log -200 --format='    %h %s' "$range" -- "${paths[@]}" | cut -c1-240
             fi
-            if ! git rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
-              cat merge.log
-              exit 1
-            fi
-            git commit --no-edit >> merge.log 2>&1
-          fi
-
-          if ! cargo clippy -p phoenix-loader -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-sigs -p phoenix-hook -- -D warnings > check.log 2>&1; then
-            echo "status=check-failed" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! cargo test -p phoenix-runtime -p phoenix-sigs --lib >> check.log 2>&1; then
-            echo "status=check-failed" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if ! git push origin main > check.log 2>&1; then
-            echo "status=push-failed" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "status=ready" >> "$GITHUB_OUTPUT"
-
-      - name: Trigger release build
-        if: steps.sync.outputs.status == 'ready'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh workflow run venix-release.yml --repo "$GITHUB_REPOSITORY" --ref main
-
-      - name: Report conflict or check failure
-        if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'check-failed' || steps.sync.outputs.status == 'push-failed'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STATUS: ${{ steps.sync.outputs.status }}
-          AHEAD: ${{ steps.sync.outputs.ahead }}
-        run: |
-          title="Upstream sync failed ($STATUS)"
-          if [ "$STATUS" = conflict ]; then
-            detail=$(head -n 100 conflicts.txt)
-          else
-            detail=$(tail -n 60 check.log)
-          fi
-          body=$(printf "Automatic merge of \`sunbird-tools/sunbird\` \`main\` ($AHEAD new commits) stopped with \`$STATUS\`.\n\n\`\`\`\n%s\n\`\`\`\n" "$detail")
-          echo "::error::Upstream sync stopped with $STATUS ($AHEAD new commits)"
-          printf '%s\n' "$body" >> "$GITHUB_STEP_SUMMARY"
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "Upstream sync failed in:title" --json number --jq '.[0].number // ""')
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-          fi
-          exit 1
+          } >> "$GITHUB_STEP_SUMMARY"

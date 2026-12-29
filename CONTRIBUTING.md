@@ -78,4 +78,13 @@ Changes to the native Rust loader (`crates/loader`), desktop runtime (`crates/ru
 
 - **`Venix Plugins` (`.github/workflows/venix-plugins.yml`):** runs on `venix/**` pushes (~15s), executes `typecheck`, `build`, and `bun test`, and publishes the rolling `venix-latest` GitHub Release (`external.json` + `.js` bundles).
 - **`Venix Fork Release` (`.github/workflows/venix-release.yml`):** runs on Rust/loader/script pushes, builds native `macos-arm64` and `windows-x86_64` artifacts, publishes the latest GitHub Release, and deploys the auto-update index to GitHub Pages (`https://socram03.github.io/venix/`).
-- **`Upstream Sync` (`.github/workflows/upstream-sync.yml`):** weekly merge from `sunbird-tools/sunbird` `main` (preserves Venix-owned docs, configs, and workflows automatically).
+- **[Sunbird review](.github/workflows/upstream-sync.yml)** runs on Mondays and on demand. It reads public Git history and writes only a job summary.
+
+## Reviewing Sunbird changes
+
+Keep Discord's native UI and the [desktop profile](venix/profile.json) as the baseline. Prioritize fixes for crashes, startup, updates, privacy, existing plugins and compatibility with supported Discord builds on macOS and Windows. Leave upstream redesigns, cosmetic options, mobile ports and new plugins out by default.
+
+1. Open the latest **Sunbird review** summary. The desktop list is a shortlist. The comparison link includes dependencies, shared code and plugins outside that filter.
+2. Fetch `sunbird-tools/sunbird` into an `upstream` remote and inspect candidates with `git show <sha>`. Check whether Venix already handles the case. For an independent fix, use `git cherry-pick -x <sha>` on a topic branch. For a mixed commit, port only the relevant behavior and tests and record the source SHA. Never merge the entire upstream branch.
+3. Verify the affected behavior using the checks above. Keep Venix release endpoints, Discord pins and plugin defaults under separate review. When removing unused native code, check the desktop profile and public plugin API for callers first.
+4. Once the range has been reviewed, record any deferred fixes and update `REVIEWED_THROUGH` in the workflow to the full upstream SHA shown in the summary. This records a review decision even for skipped commits. It does not change the release or imply the commits were merged.
