@@ -283,17 +283,11 @@ pub fn enabled() -> bool {
 /// Whether the switch is on and a listener is up to read what is recorded.
 ///
 /// Producers record on this and not on [`enabled`]: desktop restores the
-/// saved switch at every start and listens only once `DevTools` opens. A
-/// phone binds at launch whenever the switch is on, so there the switch
-/// alone counts and what plugins do while starting is still recorded.
+/// saved switch at every start and listens only once `DevTools` opens.
 #[must_use]
 pub fn listening() -> bool {
    let bits = BITS.load(Ordering::Relaxed);
-   if cfg!(any(target_os = "android", target_os = "ios")) {
-      bits & ON != 0
-   } else {
-      bits == ON | BOUND
-   }
+   bits == ON | BOUND
 }
 
 /// Flips the switch without starting a listener.

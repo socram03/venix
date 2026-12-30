@@ -17,19 +17,9 @@ let
   );
 
   dependencies =
-    os: manifest:
+    manifest:
     let
-      mobile = os == "android" || os == "ios";
-      excluded = [
-        (
-          if mobile then
-            ''cfg(any(windows, target_os = "macos", target_os = "linux"))''
-          else
-            ''cfg(any(target_os = "android", target_os = "ios"))''
-        )
-      ]
-      ++ lib.optional (os != "android") ''cfg(target_os = "android")'';
-      tables = builtins.removeAttrs (manifest.target or { }) excluded;
+      tables = manifest.target or { };
       names = lib.mapAttrsToList (name: dep: dep.package or name);
       direct =
         table:
@@ -42,14 +32,14 @@ let
     );
 
   closure =
-    os: roots:
+    roots:
     let
       entry = key: { inherit key; };
     in
     map (item: item.key) (
       builtins.genericClosure {
         startSet = map entry roots;
-        operator = item: map entry (dependencies os packages.${item.key}.manifest);
+        operator = item: map entry (dependencies packages.${item.key}.manifest);
       }
     );
 
@@ -63,12 +53,11 @@ let
   source =
     {
       roots,
-      os ? "linux",
       tests ? false,
       config ? true,
     }:
     let
-      selected = closure os roots;
+      selected = closure roots;
       has = name: builtins.elem name selected;
       files =
         name:
@@ -94,13 +83,6 @@ let
           ../crates/loader/winres.rs
           ../crates/ui-desktop/src/tools.sunbird.Sunbird.png
         ]
-        ++ lib.optional (tests && has "phoenix-themes") ../docs/element-rules.md
-        ++
-          lib.optionals (has "plugin-harness" && builtins.pathExists ../crates/plugin-harness/src/calls.rs)
-            [
-              ../crates/runtime-mobile/src/lib.rs
-              ../crates/runtime-desktop/src/lib.rs
-            ]
       );
     };
 

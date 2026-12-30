@@ -21,7 +21,6 @@ let
   pin = (lib.importJSON ../web/discord.json).distros.macos-aarch64;
   harness = apple.check {
     name = "macos-harness";
-    os = "macos";
     roots = [ "plugin-harness" ];
     profile = "release";
     cargoExtraArgs = "--locked -p plugin-harness";
@@ -42,19 +41,8 @@ lib.fix (self: {
     };
   };
 
-  ios-loader = apple.loader "ios" {
-    name = "ios-loader";
-    clippy = true;
-  };
-
-  ios-sim-loader = apple.loader "simulator" {
-    name = "ios-sim-loader";
-    profile = "dev-fast";
-  };
-
   macos = apple.check {
     name = "macos";
-    os = "macos";
     roots = macos ++ [ "sigscan" ];
     profile = "dev-fast";
     tests = true;
@@ -67,5 +55,13 @@ lib.fix (self: {
     '';
   };
 
-  macos-x86_64-loader = apple.loader "macos-x86_64" { name = "macos-x86_64-loader"; };
+  macos-x86_64-loader = apple.check {
+    name = "macos-x86_64-loader";
+    roots = [ "phoenix-loader" ];
+    profile = "release";
+    cargoExtraArgs = "--locked --target x86_64-apple-darwin -p phoenix-loader";
+    loader = "x86_64-apple-darwin/release/libphoenix.dylib";
+    env.MACOSX_DEPLOYMENT_TARGET = "13.0";
+    buildPhaseCargoCommand = "cargoWithProfile build $cargoExtraArgs";
+  };
 })

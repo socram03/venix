@@ -216,7 +216,7 @@ unsafe extern "C" fn tooltip<const N: usize>(
 /// Whether the row can be drawn on this build.
 pub fn ready() -> bool {
    folder_column::ready_for_row()
-      && crate::mana_theme::is_supported()
+      && (crate::modal::hooked() || crate::settings::hooked())
       && crate::modal::supports_div_id()
       && crate::sidebar::ready_for_row()
       && elements::supported()
@@ -232,7 +232,7 @@ pub fn enable(look: Option<RowLook>) {
    );
    let turned = HELD.swap(on, Ordering::AcqRel) != on;
    if turned {
-      crate::mana_theme::request_apply();
+      crate::elements::request_apply();
       // The list measured each open folder with or without its servers.
       crate::server_list::remeasure();
    }

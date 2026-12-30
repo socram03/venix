@@ -66,9 +66,9 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
+mod plugin_controls;
 pub mod plugin_page;
 mod plugins;
-mod themes;
 
 pub use card::{
    CardImage,
@@ -552,36 +552,19 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
    Plugins,
-   Themes,
    Catalog,
    General,
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 4] = [
-      Self::General,
-      Self::Plugins,
-      Self::Catalog,
-      Self::Themes,
-   ];
+   pub(crate) const ALL: [Self; 3] = [Self::General, Self::Plugins, Self::Catalog];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
          Self::General => "Sunbird",
          Self::Plugins => "Plugins",
          Self::Catalog => "Discover",
-         Self::Themes => "Themes",
       }
-   }
-
-   /// Whether the tab is listed: Themes only while a theme plugin is on.
-   pub(crate) fn shown(self) -> bool {
-      self != Self::Themes || crate::looks::themes_shown()
-   }
-
-   /// The tab, or General in place of one that is hidden.
-   fn or_general(self) -> Self {
-      if self.shown() { self } else { Self::General }
    }
 
    pub(crate) const fn id(self) -> &'static str {
@@ -589,7 +572,6 @@ impl Tab {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
          Self::Catalog => "sunbird-catalog",
-         Self::Themes => "sunbird-themes",
       }
    }
 }
@@ -634,7 +616,6 @@ pub fn selected_tab() -> Tab {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .tab
-      .or_general()
 }
 
 pub fn select_tab(tab: Tab) {
@@ -853,6 +834,8 @@ enum Action {
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   #[cfg(windows)]
+   SetDiscordRedirect,
    /// The Prerelease Channel switch, which `channel_gate` may hold back.
    SetPrerelease,
    ChannelStep(ChannelStep),
@@ -879,15 +862,6 @@ enum Action {
    InstallFromRepo(String, String),
    AddRepository,
    RemoveRepository(String),
-   ToggleTheme(String),
-   ImportThemeFile,
-   ImportThemeUrl,
-   DeleteTheme(String),
-   /// Opens a theme's file in the system's text editor.
-   EditTheme(String),
-   /// Opens a theme's `@param` settings.
-   ThemeSettings(String),
-   OpenThemesFolder,
    OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
@@ -970,6 +944,12 @@ unsafe fn switch_callback(
             // The channel switch shows a restart row once it differs.
             crate::settings::refresh();
          },
+         #[cfg(windows)]
+         Action::SetDiscordRedirect => {
+            crate::config::update(|config| config.redirect_discord = on);
+            std::thread::spawn(crate::config::save_preferences_only);
+            crate::settings::refresh();
+         },
          Action::SetPrerelease => {
             crate::channel_gate::request(if on {
                phoenix_runtime::update::Channel::Prerelease
@@ -980,7 +960,6 @@ unsafe fn switch_callback(
             crate::settings::refresh();
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
-         Action::ToggleTheme(file) => themes::toggle(file, on),
          Action::SetCatalogInstalled(_) => {
             UI_STATE
                .lock()
@@ -1181,12 +1160,6 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                .open_menu = None;
             std::thread::spawn(plugins::import_list);
          },
-         Action::ImportThemeFile => themes::import_file(),
-         Action::ImportThemeUrl => themes::import_url(),
-         Action::DeleteTheme(file) => themes::confirm_delete(file),
-         Action::EditTheme(file) => themes::edit(file),
-         Action::ThemeSettings(file) => themes::open_settings(file),
-         Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => {
             UI_STATE
                .lock()
@@ -1579,19 +1552,6 @@ impl Style {
 
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
-   }
-
-   /// The color of a `Some(Background::Solid(hsla))`: tag `0`, a color space
-   /// that is not `None`'s `2`.
-   pub fn solid(&self) -> Option<[f32; 4]> {
-      let field = self.at.background;
-      (field + 0x18 <= self.at.bytes)
-         .then(|| {
-            // SAFETY: `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
-            unsafe { self.ptr.add(field).cast::<[u32; 6]>().read_unaligned() }
-         })
-         .filter(|words| words[0] == 0 && words[1] != 2)
-         .map(|words| std::array::from_fn(|at| f32::from_bits(words[2 + at])))
    }
 
    /// `Some(Background::Solid(hsla))`: tag `0`, the color at `+8`, and zeroed
@@ -1994,32 +1954,6 @@ impl Builder {
       action: Action,
    ) -> Option<RawAnyElement> {
       self.tinted_icon_button(id, svg, fallback, label, self.theme.muted, action)
-   }
-
-   /// Discord's `mana` icon as a toolbar button running `action`, with
-   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
-   /// `id` names the tooltip's element.
-   fn tool_button(
-      &self,
-      id: &str,
-      mana: &str,
-      label: &str,
-      color: [f32; 4],
-      action: Action,
-   ) -> Option<RawAnyElement> {
-      let mut cell = chain(self.sym.div_flex, self.raw_div());
-      self.style_div(&mut cell, |s| {
-         s.lengths(&s.at.padding, gpui_px(6.0));
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-      });
-      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
-      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
-         let mut icon = svg_icon(self, svgs, path, gpui_px(20.0), color);
-         self.push_any(&mut cell, &mut icon);
-      } else {
-         cell = self.push_div(cell, self.text_line(label, color, 13.0)?);
-      }
-      crate::composer::buttons::with_tooltip(self.clickable(cell, action), id, label)
    }
 
    /// [`Self::icon_button`] in `color`, like the theme's danger red for a
@@ -3844,11 +3778,10 @@ pub fn render_sunbird_page(
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
 
-   let mut ui = UI_STATE
+   let ui = UI_STATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   ui.tab = ui.tab.or_general();
    let plugins = phoenix_runtime::plugins();
    page::render(&b, &ui, &plugins, sret, window, app);
    true

@@ -46,38 +46,12 @@
 !crates/runtime-desktop/src/venix-menu.ttf
 !crates/ui-desktop/src/dashboard.html
 !crates/ui-desktop/src/tools.sunbird.Sunbird.png
-!crates/themes/src/mobile/*.in
-!crates/themes/tests/
-!crates/themes/tests/*.rs
-!crates/themes/tests/fixtures/
-!crates/themes/tests/fixtures/mobile/
-!crates/themes/tests/fixtures/mobile/*
-!crates/ui-mobile/src/props.in
-!crates/ui-mobile/src/templates.json
-!crates/patcher/keys/
-!crates/patcher/keys/README.md
-!crates/patcher/keys/lineage
-!crates/patcher/keys/phoenix.der
-!crates/patcher/keys/phoenix.pk8
-
-!docs/
-!docs/phoenix-*.json
-!docs/phoenix-*.md
-!docs/element-rules.md
 
 !wit/
 !wit/*.wit
 
-!frida/
-!frida/*.js
-!frida/*.mjs
-!frida/*.sh
-!frida/package.json
-!frida/package-lock.json
-
 !nix/
 !nix/*.nix
-!nix/*.nu
 !nix/live-windows/
 !nix/live-windows/*
 !nix/live-macos/
@@ -103,7 +77,6 @@
 !scripts/*.ps1
 !scripts/*.py
 !scripts/*.sh
-!scripts/mobile-colors.json
 !scripts/microcord/
 !scripts/microcord/*.sh
 !scripts/microcord/*.py
@@ -115,8 +88,6 @@
 !web/tools/
 !web/tools/*.ts
 !web/plugins/
-!web/plugins/frida-*.js
-!web/plugins/frida-gadget-*.so.gz
 !web/plugins/platform-indicators/
 !web/plugins/platform-indicators/*.svg
 !web/plugins/platform-indicators/*.png

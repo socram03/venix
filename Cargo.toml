@@ -3,13 +3,10 @@ members  = [
   "crates/hook",
   "crates/inject",
   "crates/loader",
-  "crates/patcher",
-  "crates/patcher-web",
   "crates/plugin-harness",
   "crates/plugin-pack",
   "crates/runtime",
   "crates/runtime-desktop",
-  "crates/runtime-mobile",
   "crates/sdk",
   "crates/sdk-macros",
   "crates/sigs",
@@ -18,8 +15,6 @@ members  = [
   "crates/stand-in-demo",
   "crates/themes",
   "crates/ui-desktop",
-  "crates/ui-mobile",
-  "crates/wire",
 ]
 resolver = "3"
 
@@ -29,7 +24,6 @@ license = "EUPL-1.2"
 version = "0.8.6"
 
 [workspace.dependencies]
-android_logger          = { default-features = false, version = "0.15" }
 base64                  = "0.23"
 crc32fast               = "1"
 flub                    = "0.1"
@@ -40,22 +34,17 @@ iced-x86                = { default-features = false, features = [
   "intel",
   "std"
 ], version = "1.22" }
-jni-sys                 = "0.4"
 libc                    = "0.2"
 log                     = "0.4"
 memchr                  = "2"
 misstep                 = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
 object                  = { default-features = false, features = [ "elf", "macho", "pe", "read_core", "std" ], version = "0.41" }
-patcher                 = { path = "crates/patcher" }
 phoenix-hook            = { path = "crates/hook" }
 phoenix-runtime         = { path = "crates/runtime" }
 phoenix-runtime-desktop = { path = "crates/runtime-desktop" }
-phoenix-runtime-mobile  = { path = "crates/runtime-mobile" }
 phoenix-sigs            = { path = "crates/sigs" }
 phoenix-themes          = { path = "crates/themes" }
 phoenix-ui-desktop      = { path = "crates/ui-desktop" }
-phoenix-ui-mobile       = { path = "crates/ui-mobile" }
-phoenix-wire            = { path = "crates/wire" }
 pound                   = "0.6.2"
 proc-macro2             = "1"
 quote                   = "1"
@@ -79,7 +68,6 @@ wasmtime                = { default-features = false, features = [
 wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.264" }
 wit-component           = "0.264"
 wit-parser              = "0.264"
-zip                     = { default-features = false, version = "9" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -104,8 +92,3 @@ incremental   = true
 lto           = false
 opt-level     = 1
 strip         = "debuginfo"
-
-# wasm-bindgen reads the target_features section that strip removes.
-[profile.wasm]
-inherits = "release"
-strip    = false

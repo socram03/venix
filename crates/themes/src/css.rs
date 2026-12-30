@@ -69,15 +69,6 @@ pub(crate) enum Scope {
    Light,
 }
 
-impl Scope {
-   pub(crate) const fn includes(self, mode: ThemeMode) -> bool {
-      matches!(
-         (self, mode),
-         (Self::Both, _) | (Self::Dark, ThemeMode::Dark) | (Self::Light, ThemeMode::Light)
-      )
-   }
-}
-
 /// Returns whether a single simple selector token is a global/root or Discord
 /// theme scope token (rejecting component selectors like `.sidebar`).
 fn is_global_token(token: &str) -> bool {
@@ -145,16 +136,6 @@ fn classify_single_selector(selector: &str) -> Option<Scope> {
       (false, true) => Some(Scope::Light),
       _ => Some(Scope::Both),
    }
-}
-
-/// The scope of a block the token reader takes, one whose every selector is
-/// a global or theme scope.
-pub(crate) fn global_scope(selector_list: &str) -> Option<Scope> {
-   selector_list
-      .split(',')
-      .all(|selector| classify_single_selector(selector).is_some())
-      .then(|| classify_selector(selector_list))
-      .flatten()
 }
 
 /// Classifies a comma-separated selector list by unioning the scopes of all
@@ -239,7 +220,7 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
 
 /// Extracts `--name: value` declarations from a single declaration block body.
 fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
-   for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
+   for (name, raw_val) in declarations(body) {
       if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
          continue;
       }
@@ -318,8 +299,8 @@ fn parse_blocks(
       return false;
    }
    let mut found_block = false;
-   for Statement { head, body, .. } in statements(clean, 0).0 {
-      let (selector, Some((body, _))) = (head, body) else {
+   for Statement { head, body } in statements(clean) {
+      let (selector, Some(body)) = (head, body) else {
          continue;
       };
       found_block = true;
@@ -414,11 +395,6 @@ impl<'a> Vars<'a> {
          deep: BTreeMap::new(),
          open: Vec::new(),
       }
-   }
-
-   /// `text` with each `var(--name, fallback)` put in.
-   pub(crate) fn expand(&mut self, text: &str) -> Result<String, String> {
-      self.text(text, 0).map_err(Unread::why)
    }
 
    pub(crate) fn get(&mut self, name: &str) -> Result<String, String> {

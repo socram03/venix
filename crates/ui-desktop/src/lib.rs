@@ -1,7 +1,6 @@
 //! Desktop UI host primitives for Phoenix (Windows / macOS / Linux).
 //!
-//! Desktop Phoenix renders natively in Rust with GPUI rather than Android's
-//! serialized UI-op bridge (`phoenix-ui-mobile`). This crate owns the
+//! Desktop Phoenix renders natively in Rust with GPUI. This crate owns the
 //! desktop-side UI interactions: clipboard, opening URLs, the system tray,
 //! native notifications, and the `DevTools` page served over localhost.
 //!
@@ -389,11 +388,6 @@ impl Pick {
       title:      "Install Sunbird Plugin (.js, .wasm)",
       label:      "Sunbird Plugins",
       extensions: &["js", "wasm"],
-   };
-   pub const THEME: Self = Self {
-      title:      "Import Sunbird Theme (.css, .json)",
-      label:      "Themes",
-      extensions: &["css", "json"],
    };
    pub const PLUGIN_LIST: Self = Self {
       title:      "Import Sunbird Plugin List (.json)",

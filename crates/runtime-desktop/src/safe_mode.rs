@@ -50,18 +50,7 @@ static REASON: OnceLock<Reason> = OnceLock::new();
 /// mode on for the runtime when it should be. Runs before plugins load.
 pub fn begin(home: &Path) {
    let _ = HOME.set(home.to_path_buf());
-   let asked = std::fs::remove_file(home.join(ASKED_FILE)).is_ok();
-   let streak = std::fs::read_to_string(home.join(STREAK_FILE))
-      .ok()
-      .and_then(|text| text.trim().parse::<u32>().ok())
-      .unwrap_or(0);
-   let reason = if asked {
-      Some(Reason::Asked)
-   } else if streak >= LIMIT {
-      Some(Reason::Unclean)
-   } else {
-      None
-   };
+   let (reason, streak) = startup_reason(home);
    if let Some(reason) = reason {
       log::warn!("safe mode: plugins stay off this start ({streak} bad sessions in a row)");
       let _ = REASON.set(reason);
@@ -73,6 +62,29 @@ pub fn begin(home: &Path) {
    let _ = std::thread::Builder::new()
       .name("sunbird-safe-mode".to_owned())
       .spawn(move || watch(streak));
+}
+
+fn startup_reason(home: &Path) -> (Option<Reason>, u32) {
+   let asked = match std::fs::remove_file(home.join(ASKED_FILE)) {
+      Ok(()) => true,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+      Err(err) => {
+         log::warn!("safe mode: could not clear {ASKED_FILE}: {err}");
+         true
+      },
+   };
+   let streak = std::fs::read_to_string(home.join(STREAK_FILE))
+      .ok()
+      .and_then(|text| text.trim().parse::<u32>().ok())
+      .unwrap_or(0);
+   let reason = if asked {
+      Some(Reason::Asked)
+   } else if streak >= LIMIT {
+      Some(Reason::Unclean)
+   } else {
+      None
+   };
+   (reason, streak)
 }
 
 /// Why plugins are off this start, if they are.
@@ -132,4 +144,27 @@ extern "C" fn clean_exit() {
 
 unsafe extern "C" {
    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn consume_restart_request_and_recover_after_repeated_crashes() {
+      let home = std::env::temp_dir().join(format!("venix-safe-{}", std::process::id()));
+      std::fs::create_dir(&home).unwrap();
+      let asked = home.join(ASKED_FILE);
+      std::fs::write(&asked, "").unwrap();
+      assert!(matches!(startup_reason(&home), (Some(Reason::Asked), 0)));
+      assert!(matches!(startup_reason(&home), (None, 0)));
+      std::fs::write(home.join(STREAK_FILE), "1").unwrap();
+      assert!(matches!(startup_reason(&home), (None, 1)));
+      std::fs::write(home.join(STREAK_FILE), "2").unwrap();
+      assert!(matches!(startup_reason(&home), (Some(Reason::Unclean), 2)));
+      // Even an unremovable marker must keep native constructors from running.
+      std::fs::create_dir(asked).unwrap();
+      assert!(matches!(startup_reason(&home), (Some(Reason::Asked), 2)));
+      std::fs::remove_dir_all(home).unwrap();
+   }
 }

@@ -220,7 +220,7 @@ struct App {
 
 /// # Safety
 ///
-/// Called with a live App inside GPUI's UI-thread render, or null.
+/// Called with a live App inside a GPUI UI-thread render or update, or null.
 pub unsafe fn observe_app(app: *mut c_void) {
    let Some(layout) = LAYOUT.get() else { return };
    if APP.get().is_some() || app.is_null() {
@@ -311,7 +311,7 @@ pub unsafe fn capture(target: Target, window: *mut c_void) {
 
 /// Runs `task` with the live `&mut App` on GPUI's UI thread, inside an
 /// update the way a listener runs. False, with `task` dropped unrun, before
-/// Discord has drawn a chat bar or where this build has no transport.
+/// an App has been observed or where this build has no transport.
 pub fn with_app(task: Task) -> bool {
    let (Some(_), Some(wake)) = (APP.get(), WAKE.get()) else {
       return false;

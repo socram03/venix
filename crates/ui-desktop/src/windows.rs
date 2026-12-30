@@ -999,9 +999,13 @@ fn claim_links() -> Result<(), Error> {
    let phoenix = phoenix_exe()?;
    let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
    spawn_watch("discord links", watched, move || {
-      let reclaim = read_value(LINK_KEY, "")
-         .is_none_or(|current| current != command && current.to_lowercase().contains(&phoenix));
-      if reclaim { write_value(LINK_KEY, "", Some(&command)) } else { Ok(()) }
+      let reclaim =
+         read_value(LINK_KEY, "").is_some_and(|current| discord_link(&current, &phoenix));
+      if reclaim {
+         write_value(LINK_KEY, "", Some(&command))
+      } else {
+         Ok(())
+      }
    })
 }
 
@@ -1011,22 +1015,20 @@ fn claim_links() -> Result<(), Error> {
 /// exists the value is deleted instead, so login never starts Discord twice.
 fn claim_startup() -> Result<(), Error> {
    let launcher = installed_launcher()?.display().to_string();
-   let launcher_lower = launcher.to_lowercase();
    let phoenix = phoenix_exe()?;
    let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
    spawn_watch("discord startup", watched, move || {
-      let ours = read_value(RUN_KEY, RUN_VALUE).is_some();
+      let ours = read_value(RUN_KEY, RUN_VALUE)
+         .is_some_and(|command| login_args(&command, &launcher).is_some());
       for (name, command) in string_values(RUN_KEY)? {
-         if name == RUN_VALUE {
+         if name.eq_ignore_ascii_case(RUN_VALUE) {
             continue;
          }
-         let lower = command.to_lowercase();
-         if ours && (lower.contains(&phoenix) || lower.contains(&launcher_lower)) {
+         let args = login_args(&command, &phoenix);
+         if ours && (args.is_some() || login_args(&command, &launcher).is_some()) {
             write_value(RUN_KEY, &name, None)?;
-         } else if let Some(args) =
-            lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
-         {
-            let rerouted = format!("\"{launcher}\"{}", args.trim_start_matches('"'));
+         } else if let Some(args) = args {
+            let rerouted = format!("\"{launcher}\"{args}");
             write_value(RUN_KEY, &name, Some(&rerouted))?;
          }
       }
@@ -1034,10 +1036,74 @@ fn claim_startup() -> Result<(), Error> {
    })
 }
 
-/// This Discord's exe path, lowercased for matching registry commands.
+/// Match only the executable, never a path passed to another program.
+fn direct_args<'a>(command: &'a str, exe: &str) -> Option<&'a str> {
+   let command = command.trim();
+   let (path, args) = if let Some(quoted) = command.strip_prefix('"') {
+      let (path, rest) = quoted.split_once('"')?;
+      if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+         return None;
+      }
+      (path, rest)
+   } else {
+      command.split_once([' ', '\t']).unwrap_or((command, ""))
+   };
+   path.eq_ignore_ascii_case(exe).then(|| args.trim())
+}
+
+fn discord_link(command: &str, exe: &str) -> bool {
+   let Some(args) = direct_args(command, exe) else {
+      return false;
+   };
+   let url = args
+      .strip_prefix("--url -- ")
+      .or_else(|| args.strip_prefix("--url "))
+      .unwrap_or(args);
+   matches!(url, r#""%1""# | "%1")
+}
+
+#[test]
+fn link_commands_leave_custom_handlers_alone() {
+   let exe = r"C:\Discord.exe";
+   assert!(discord_link(r#""C:\Discord.exe" --url -- "%1""#, exe));
+   assert!(discord_link(r"C:\Discord.exe %1", exe));
+   assert!(!discord_link(r"other.exe C:\Discord.exe %1", exe));
+   assert!(!discord_link(r"C:\Discord.exe --custom %1", exe));
+}
+
+/// Only standard login commands can be redirected or deduplicated. Keep custom
+/// flags intact.
+fn login_args(command: &str, exe: &str) -> Option<&'static str> {
+   match direct_args(command, exe)? {
+      "" => Some(""),
+      "--start-minimized" | "-- --start-minimized" => Some(" -- --start-minimized"),
+      _ => None,
+   }
+}
+
+#[test]
+fn login_commands_preserve_wrappers_and_custom_arguments() {
+   let exe = r"C:\My Apps\Discord.exe";
+   assert_eq!(login_args(r#""c:\My Apps\Discord.exe""#, exe), Some(""));
+   assert_eq!(
+      login_args(r#""C:\My Apps\Discord.exe" --start-minimized"#, exe),
+      Some(" -- --start-minimized")
+   );
+   assert_eq!(
+      login_args(r#"wrapper.exe "C:\My Apps\Discord.exe""#, exe),
+      None
+   );
+   assert_eq!(
+      login_args(r#""C:\My Apps\Discord.exe" --custom"#, exe),
+      None
+   );
+   assert_eq!(login_args(r#""C:\My Apps\Discord.exe".other"#, exe), None);
+}
+
+/// This Discord's exe path for matching registry commands.
 fn phoenix_exe() -> Result<String, Error> {
    std::env::current_exe()
-      .map(|exe| exe.display().to_string().to_lowercase())
+      .map(|exe| exe.display().to_string())
       .map_err(|err| {
          Error::Platform {
             message: format!("current exe: {err}"),

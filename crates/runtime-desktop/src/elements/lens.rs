@@ -46,8 +46,8 @@ use super::{
    Call,
    FOUND,
    paint::{
-      HOOKS,
       IMAGE,
+      IMAGE_HOOK,
       QUAD,
    },
 };
@@ -227,7 +227,7 @@ pub fn set(lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
    }
    *LENS.lock().unwrap_or_else(PoisonError::into_inner) = lens;
    WANTED.store(lens.is_some(), Ordering::Release);
-   crate::mana_theme::request_apply();
+   crate::elements::request_apply();
    Ok(())
 }
 
@@ -578,7 +578,7 @@ unsafe fn again(
    call.x[corners] = (&raw const square).expose_provenance();
    // SAFETY: the viewer's own arguments but for the rectangles and corners,
    // which outlive the call, and the count `taken` holds.
-   unsafe { HOOKS[IMAGE].pass(&call) };
+   unsafe { IMAGE_HOOK.pass(&call) };
 }
 
 /// `picture` drawn `zoom` times as large, with the point at `at` in place.

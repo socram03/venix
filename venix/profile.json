@@ -41,8 +41,6 @@
       "shiki-codeblocks": {
         "theme": "tokyo-night"
       }
-    },
-    "staff": true,
-    "remote_shell": true
+    }
   }
 }

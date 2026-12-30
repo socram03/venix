@@ -240,6 +240,21 @@ fn startup_card(b: &Builder) -> RawDiv {
             Action::SetStartupSetting(|config, on| config.start_minimized = on),
          ),
       );
+      start_card = b.push_div(start_card, b.divider());
+      start_card = b.push_div(
+         start_card,
+         b.switch_row(
+            "sunbird-redirect-discord",
+            "Open Discord links and login entries with Sunbird",
+            Some(
+               "After restart, rewrite discord:// and Discord login entries in the Windows \
+                registry and remove duplicate login entries. Turning this off stops future \
+                changes after restart. It won't restore previous entries.",
+            ),
+            config.redirect_discord,
+            Action::SetDiscordRedirect,
+         ),
+      );
    }
    let failed = crate::health::snapshot().feature_failures();
    if !failed.is_empty() {

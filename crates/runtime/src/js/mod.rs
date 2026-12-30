@@ -170,11 +170,7 @@ impl SeenUrls {
 const CONSOLE: &str = "console";
 
 /// `phoenix.platform`, the client the runtime is built into.
-const PLATFORM: &str = if cfg!(target_os = "android") {
-   "android"
-} else if cfg!(target_os = "ios") {
-   "ios"
-} else if cfg!(windows) {
+const PLATFORM: &str = if cfg!(windows) {
    "windows"
 } else if cfg!(target_os = "macos") {
    "macos"

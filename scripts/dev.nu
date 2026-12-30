@@ -201,10 +201,10 @@ def "main reset" [] {
    print $"Removed ($conf)"
 }
 
-# Host unit tests for the codec, desktop UI and wire crates.
+# Host unit tests for the desktop UI.
 def "main test" [] {
    cd (root)
    with-env {CARGO_TARGET_DIR: (target)} {
-      ^cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-mobile -p phoenix-ui-desktop -p phoenix-wire
+      ^cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-desktop
    }
 }

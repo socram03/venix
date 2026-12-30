@@ -386,14 +386,6 @@ pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
       })?;
       locate::elements::element_styles(ix, &GPUI.get(ix)?, &layouts, &svg, &img)
    });
-pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
-   Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
-pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {
-   locate::svg::svg_layout(
-      ix,
-      &get("svg::svg_builders", || locate::svg::svg_builders(ix))?,
-   )
-});
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -652,10 +644,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(windows)]
       &ELEMENT_LAYOUT,
       #[cfg(windows)]
-      &ELEMENT_NODES,
-      #[cfg(windows)]
-      &ELEMENT_SVG,
-      #[cfg(windows)]
       &SCROLL_HANDLE,
       #[cfg(windows)]
       &MOUSE_MOVE,
@@ -719,7 +707,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &BUILTIN_CHOICES,
       &BUILTIN_OPTIONS,
       &BUILTIN_SECTIONS,
-      &GUILD_AFK,
       &VIEWS,
       &DELETE_COMMAND,
       &PANE_COMMANDS,

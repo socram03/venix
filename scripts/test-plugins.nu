@@ -8,8 +8,6 @@
 # tests run once as every client given. The rest is passed to the test binary, so a module name runs
 # one plugin's tests. Tests of sunbird-tools/plugins' plugins need its checkout in --plugins-repo.
 def main [
-   --android: path # libapp.so, or liblibdiscord_wasm_host.so before 358207
-   --ios: path # PhoenixFatClient
    --linux: path # discord-phoenix
    --macos: path # Discord
    --windows: path # Discord.exe
@@ -18,7 +16,7 @@ def main [
 ] {
    let root = $env.FILE_PWD | path dirname
    cd $root
-   let binaries = { android: $android, ios: $ios, linux: $linux, macos: $macos, windows: $windows }
+   let binaries = { linux: $linux, macos: $macos, windows: $windows }
       | transpose host binary
       | where binary != null
    if ($binaries | is-empty) {

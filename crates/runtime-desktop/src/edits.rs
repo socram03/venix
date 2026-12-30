@@ -63,7 +63,7 @@ pub fn set_clicks(on: bool) -> Result<(), phoenix_runtime::UiRefusal> {
       return Err(phoenix_runtime::UiRefusal::NotFoundInThisBuild);
    }
    CLICKS.store(on, Ordering::Release);
-   crate::mana_theme::request_apply();
+   crate::elements::request_apply();
    Ok(())
 }
 

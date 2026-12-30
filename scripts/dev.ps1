@@ -1,20 +1,14 @@
 <#
 .SYNOPSIS
-Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
+Build, launch, hot-reload plugins and debug Desktop Phoenix on Windows.
 
 .EXAMPLE
-.\scripts\dev.ps1                     # Fast dev-fast Rust build + patch + install + launch
-.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-android-arm64.so + install
-.\scripts\dev.ps1 -SkipBuild          # Bundle plugins + patch + install (no Rust compile)
-.\scripts\dev.ps1 -HotReload taptap   # Bundle & hot-reload one plugin over ADB (<0.5s)
+.\scripts\dev.ps1 -Desktop            # Build, copy plugins and restart Discord through the injector
+.\scripts\dev.ps1 -Desktop -Release   # Run the release build
+.\scripts\dev.ps1 -Desktop -SkipBuild # Reuse existing binaries
+.\scripts\dev.ps1 -HotReload taptap   # Bundle and reload one plugin
 .\scripts\dev.ps1 -Logs               # Print live logs from 127.0.0.1:4242
-.\scripts\dev.ps1 -Ops banner         # Inspect recent decoded UI-op batches matching "banner"
-.\scripts\dev.ps1 -Events view        # Inspect recent view/host events
-.\scripts\dev.ps1 -Tree               # Dump live Phoenix view tree from root
-.\scripts\dev.ps1 -Eval "phoenix.ui.root()"
-.\scripts\dev.ps1 -Test               # Run fast desktop Rust unit tests (phoenix-ui-mobile, phoenix-ui-desktop, phoenix-wire)
-.\scripts\dev.ps1 -Desktop            # Same loop for Desktop Phoenix: build, copy plugins, restart Discord through the injector
-.\scripts\dev.ps1 -Desktop -Logs      # Any debug-shell command above, against Desktop Phoenix (no adb)
+.\scripts\dev.ps1 -Test               # Run desktop UI unit tests
 .\scripts\dev.ps1 -Desktop -Events MESSAGE  # Gateway events, Discord's API requests and native hook hits on desktop
 .\scripts\dev.ps1 -Desktop -Eval "phoenix.native.strings('MESSAGE_CREATE')"
 .\scripts\dev.ps1 -Sigscan strings "some text"   # Offline Discord.exe lookups: check, strings, refs, dis
@@ -24,7 +18,6 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 param(
    [switch]$Release,
    [switch]$SkipBuild,
-   [switch]$NoInstall,
    [switch]$NoLaunch,
    [switch]$Test,
    [switch]$Desktop,
@@ -34,9 +27,7 @@ param(
    [switch]$Logs,
    [switch]$Health,
    [switch]$ResetOnboarding,
-   [switch]$Ops,
    [switch]$Events,
-   [switch]$Tree,
    [switch]$Clear,
    [switch]$Sigscan,
    [int]$Change,
@@ -50,8 +41,6 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 # Where plain cargo builds: CARGO_TARGET_DIR, a `.cargo/config.toml` target-dir, or `target/`.
 $TargetDir = [IO.Path]::GetFullPath((cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $RepoRoot "Cargo.toml") | ConvertFrom-Json).target_directory)
-$OutApk = if ($env:PHOENIX_OUT_APK) { $env:PHOENIX_OUT_APK } else { Join-Path $TargetDir "phoenix-updated.apk" }
-$SplitDir = $env:PHOENIX_SPLITS
 
 # Git's MinGW dlltool writes raw-dylib import libraries its ld cannot link, so
 # take dlltool from the toolchain, with the `as` it runs from its own directory.
@@ -80,18 +69,9 @@ function Find-Esbuild {
    throw "esbuild not found; set `$env:ESBUILD"
 }
 
-function Forward-DebugShell {
-   # Desktop Phoenix listens on this machine's own 127.0.0.1:4242, which a
-   # forward would take.
-   if ($Desktop) { return }
-   adb start-server | Out-Null
-   adb forward tcp:4242 tcp:4242 | Out-Null
-}
-
-# Desktop's shell is always on, so it wants the per-start token it writes
+# Desktop Phoenix authenticates requests with a per-start token stored
 # beside its plugins.
 function Get-DebugHeaders {
-   if (-not $Desktop) { return @{} }
    # The loader writes the token under the running install's data folder:
    # DiscordPhoenix for the official install, <channel>\phoenix for a Discord
    # channel install. Take the most recently written, which is the live one.
@@ -183,12 +163,10 @@ function Stop-Phoenix($phoenix) {
 }
 
 function Invoke-DebugGet([string]$Path) {
-   Forward-DebugShell
    Invoke-RestMethod -Uri "http://127.0.0.1:4242$Path" -Headers (Get-DebugHeaders)
 }
 
 function Invoke-DebugPost([string]$Path, [string]$Body = "", [string]$ContentType = "text/plain") {
-   Forward-DebugShell
    Invoke-RestMethod -Uri "http://127.0.0.1:4242$Path" -Method Post -Body $Body -ContentType $ContentType -Headers (Get-DebugHeaders)
 }
 
@@ -197,7 +175,7 @@ if ($Test) {
    Push-Location $RepoRoot
    try {
       $env:CARGO_TARGET_DIR = $TargetDir
-      cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-mobile -p phoenix-ui-desktop -p phoenix-wire
+      cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-desktop
       exit $LASTEXITCODE
    } finally {
       Pop-Location
@@ -238,19 +216,9 @@ if ($Eval) {
    Invoke-DebugPost "/eval" $Eval
    exit 0
 }
-if ($Ops) {
-   $q = if ($Arg) { "?match=$([uri]::EscapeDataString($Arg))" } else { "" }
-   Invoke-DebugGet "/ops$q" | ConvertTo-Json -Depth 12
-   exit 0
-}
 if ($Events) {
    $q = if ($Arg) { "?match=$([uri]::EscapeDataString($Arg))" } else { "" }
    Invoke-DebugGet "/events$q" | ConvertTo-Json -Depth 12
-   exit 0
-}
-if ($Tree) {
-   $p = if ($Arg) { "/tree/$Arg" } else { "/tree" }
-   Invoke-DebugGet $p | ConvertTo-Json -Depth 16
    exit 0
 }
 
@@ -267,7 +235,6 @@ if ($HotReload) {
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       $body = [System.IO.File]::ReadAllBytes($tmp)
       $type = if ($rust) { "application/wasm" } else { "text/javascript; charset=utf-8" }
-      Forward-DebugShell
       $resp = Invoke-RestMethod -Uri "http://127.0.0.1:4242/plugins/$HotReload" -Method Put -Body $body -ContentType $type -Headers (Get-DebugHeaders)
       Write-Host "Hot-reloaded $HotReload`: $($resp | ConvertTo-Json -Compress)"
    } finally {
@@ -368,74 +335,4 @@ if ($Desktop) {
    exit 0
 }
 
-# Build + bundle + patch + install loop
-if (-not $SplitDir) {
-   throw "Set PHOENIX_SPLITS to the folder holding base.apk, config.arm64_v8a.apk, config.xxhdpi.apk and config.en.apk"
-}
-Push-Location $RepoRoot
-try {
-   $profileName = if ($Release) { "release" } else { "dev-fast" }
-   $soPath = Join-Path $TargetDir "aarch64-linux-android\$profileName\libphoenix.so"
-
-   if (-not $SkipBuild) {
-      $ndk = if ($env:ANDROID_NDK_HOME -and (Test-Path $env:ANDROID_NDK_HOME)) {
-         $env:ANDROID_NDK_HOME
-      } else {
-         (Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk" | Sort-Object Name -Descending | Select-Object -First 1).FullName.Replace('\', '/')
-      }
-      $clangVer = (Get-ChildItem "$ndk/toolchains/llvm/prebuilt/windows-x86_64/lib/clang" | Select-Object -First 1).Name
-      $env:ANDROID_NDK_HOME = $ndk
-      $env:CARGO_TARGET_DIR = $TargetDir
-      if (-not $env:LIBCLANG_PATH) { $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin" }
-      [Environment]::SetEnvironmentVariable(
-         "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android",
-         "--target=aarch64-linux-android28 --sysroot=$ndk/toolchains/llvm/prebuilt/windows-x86_64/sysroot -isystem $ndk/toolchains/llvm/prebuilt/windows-x86_64/lib/clang/$clangVer/include",
-         "Process"
-      )
-      $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'mingw' }) -join ';'
-      $env:PATH = "$(Get-WinTools);$cleanPath"
-
-      Write-Host "Building phoenix-loader (arm64-v8a, profile=$profileName)..."
-      $cargoArgs = @("+stable-x86_64-pc-windows-gnu", "ndk", "-t", "arm64-v8a", "-P", "28", "--link-builtins", "build", "-p", "phoenix-loader")
-      if ($Release) { $cargoArgs += "--release" } else { $cargoArgs += @("--profile", "dev-fast") }
-      & cargo @cargoArgs
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      if ($Release) {
-         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so") -Force
-         Write-Host "Updated web/plugins/libphoenix-android-arm64.so"
-      }
-   }
-
-   $env:ESBUILD = Find-Esbuild
-   node web/tools/bundle-plugins.ts
-   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so" }
-   $plugins = (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
-      Where-Object { $_.name -ne "example" } |
-      ForEach-Object { Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' } | ForEach-Object { "--plugin"; $_.Path } }
-
-   $splits = @(
-      (Join-Path $SplitDir "base.apk"),
-      (Join-Path $SplitDir "config.arm64_v8a.apk"),
-      (Join-Path $SplitDir "config.xxhdpi.apk"),
-      (Join-Path $SplitDir "config.en.apk")
-   ) | Where-Object { Test-Path $_ }
-   & cargo +stable-x86_64-pc-windows-gnu run --release -p patcher -- --merge --out $OutApk `
-      --loader $loader --lib "libshadowhook_nothing.so=$(Join-Path $RepoRoot "web\plugins\libshadowhook_nothing-arm64.so")" `
-      @plugins @splits
-   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-   if (-not $NoInstall) {
-      adb start-server | Out-Null
-      adb install -r $OutApk
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      if (-not $NoLaunch) {
-         adb shell am force-stop com.discord
-         adb shell monkey -p com.discord -c android.intent.category.LAUNCHER 1 | Out-Null
-      }
-   }
-} finally {
-   Pop-Location
-}
+Get-Help $PSCommandPath -Examples

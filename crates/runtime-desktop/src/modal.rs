@@ -1033,7 +1033,7 @@ static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Marks a page drawn outside a modal. The first bit left: 63 is the wasm
 /// host's `OWNED`, which a wasm panel id already carries, and 62 is where
-/// the theme editor's trees count from.
+/// the plugin settings trees count from.
 const OUTSIDE_MODAL: u64 = 1 << 61;
 
 /// Takes a page drawn outside a modal out of [`NEXT_PAGE_ID`]'s range, since
@@ -1181,7 +1181,6 @@ struct FieldEntities {
    code:           Option<RawEntity>,
    plugins_search: Option<RawEntity>,
    catalog_search: Option<RawEntity>,
-   themes_search:  Option<RawEntity>,
 }
 
 impl FieldEntities {
@@ -1192,7 +1191,6 @@ impl FieldEntities {
          FieldSlot::Code => &mut self.code,
          FieldSlot::PluginsSearch => &mut self.plugins_search,
          FieldSlot::CatalogSearch => &mut self.catalog_search,
-         FieldSlot::ThemesSearch => &mut self.themes_search,
       }
    }
 }
@@ -1204,7 +1202,6 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
       code:           None,
       plugins_search: None,
       catalog_search: None,
-      themes_search:  None,
    })
 });
 
@@ -1815,7 +1812,6 @@ enum FieldSlot {
    Code,
    PluginsSearch,
    CatalogSearch,
-   ThemesSearch,
 }
 
 /// Which Sunbird settings tab owns a persistent search box.
@@ -1823,7 +1819,6 @@ enum FieldSlot {
 pub enum SearchScope {
    Plugins,
    Catalog,
-   Themes,
 }
 
 /// A text box drawn on a page, and what it holds.
@@ -1833,7 +1828,7 @@ pub struct PageField {
 }
 
 /// A Sunbird tab's own search box, kept separate per tab so queries never bleed
-/// across Plugins, Discover, and Themes.
+/// across Plugins and Discover.
 pub fn search_field(
    app: *mut c_void,
    window: *mut c_void,
@@ -1842,7 +1837,6 @@ pub fn search_field(
    let (slot, placeholder) = match scope {
       SearchScope::Plugins => (FieldSlot::PluginsSearch, "Search installed plugins..."),
       SearchScope::Catalog => (FieldSlot::CatalogSearch, "Search catalog..."),
-      SearchScope::Themes => (FieldSlot::ThemesSearch, "Search themes..."),
    };
    let tf = FIELD_SYM.get()?;
    // SAFETY: called from the settings section's render on the GPUI main
@@ -3920,7 +3914,8 @@ unsafe extern "C" fn overlay_render_detour(
    } else {
       // SAFETY: `[cx]` is `*mut gpui::App` inside `Context<Workspace>`.
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
-      // SAFETY: `app` is null or a live `&mut gpui::App` on the UI thread.
+      crate::elements::flush_pending();
+      // SAFETY: this render owns the live GPUI App on its UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: `cx` is this UI-thread render's live Context<Workspace>,

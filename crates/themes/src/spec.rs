@@ -14,7 +14,6 @@ use crate::{
       parse_css,
       resolve_all_vars,
    },
-   elements::Elements,
    manifest::ThemeManifest,
    params::Picked,
 };
@@ -117,13 +116,6 @@ impl ThemeSpec {
          picked:       Picked::new(),
          source:       vec![css.to_owned()],
       }
-   }
-
-   /// Its element rules, the rules for Discord's elements that tokens cannot
-   /// say, read from each of its stylesheets in turn as one sheet.
-   #[must_use]
-   pub fn elements(&self) -> Elements {
-      Elements::parse(&self.source, self)
    }
 
    /// This theme with `picked` for its `@param`s.
@@ -231,7 +223,6 @@ impl ThemeSpec {
    pub fn is_active(&self) -> bool {
       self.resolve(ThemeMode::Dark).is_active()
          || self.resolve(ThemeMode::Light).is_active()
-         || !self.elements().is_empty()
    }
 }
 

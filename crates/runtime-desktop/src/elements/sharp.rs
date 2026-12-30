@@ -60,7 +60,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 pub fn ready() -> bool {
-   HOOKED.get().is_some() && crate::gpui_theme::draw_hooked()
+   HOOKED.get().is_some() && crate::renderer::draw_hooked()
 }
 
 /// Whether the frame being painted has a marked picture.

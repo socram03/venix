@@ -1,8 +1,4 @@
 # GitHub's language bar skips vendored/generated files.
 plugin/rquickjs-sys/** linguist-vendored
-plugin/hook/shadowhook/** linguist-vendored
-web/plugins/frida-* linguist-vendored
-**/bindings/*-linux-android.rs linguist-generated
-docs/phoenix-* linguist-generated
 *.lock linguist-generated
 scripts/microcord/*.sh text eol=lf

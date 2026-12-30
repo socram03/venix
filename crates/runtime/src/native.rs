@@ -567,6 +567,11 @@ fn offer_restart(owner: &str) {
 /// without it waits for its plugin's `load`.
 pub fn load_early(home: &Path) {
    let _ = HOME.set(home.to_owned());
+   // This runs before the JS/WASM engine can filter disabled plugins.
+   // Even opening a library may run its constructors.
+   if crate::safe_mode() {
+      return;
+   }
    let ran = accepted()
       .into_iter()
       .map(|(owner, plugin)| (owner, plugin.running))

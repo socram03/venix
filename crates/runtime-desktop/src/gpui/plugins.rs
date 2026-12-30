@@ -21,7 +21,7 @@ use super::{
    page,
 };
 
-/// Settings' gear, for a row whose plugin or theme has settings.
+/// Settings' gear, for a row whose plugin has settings.
 pub(super) const GEAR_SVG: &str =
    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
     d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
@@ -146,7 +146,7 @@ pub(super) fn open_folder() {
    let Some(dir) = phoenix_runtime::state().map(phoenix_runtime::State::plugins_dir) else {
       return;
    };
-   std::thread::spawn(move || crate::gpui_theme::open_dir(&dir));
+   std::thread::spawn(move || crate::open_dir(&dir));
 }
 
 /// Copies the plugin list to the clipboard, as there is no save dialog to

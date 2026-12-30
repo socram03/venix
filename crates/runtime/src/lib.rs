@@ -1400,7 +1400,6 @@ pub fn start_hooked(
       }
    }
    js.retain(|(name, _)| !components.contains_key(name));
-   #[allow(unused_mut, reason = "iOS has no wasm plugins to add")]
    let mut plugins = js::load_plugins(state, js)?;
    match wasm::start(&state.home) {
       Ok(host) => {

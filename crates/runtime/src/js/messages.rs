@@ -90,13 +90,7 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
 pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<Object<'js>> {
    let argument = Object::new(ctx.clone())?;
    argument.set("channelId", channel_id)?;
-   #[cfg(not(any(target_os = "android", target_os = "ios")))]
    argument.set("currentUserId", Value::new_null(ctx.clone()))?;
-   #[cfg(any(target_os = "android", target_os = "ios"))]
-   argument.set(
-      "currentUserId",
-      crate::account::current_user().map(|id| id.to_string()),
-   )?;
    // Desktop shows a wasm command's reply the same way.
    argument.set(
       "reply",

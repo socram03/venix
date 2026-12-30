@@ -27,10 +27,6 @@ reviews:
     - "!Cargo.lock"
     - "!flake.lock"
     - "!venix/dist/**"
-    - "!docs/phoenix-*.json"
-    - "!crates/ui-mobile/src/props.in"
-    - "!crates/ui-mobile/templates.json"
-    - "!web/plugins/frida-*"
 
   path_instructions:
     - path: "venix/**"

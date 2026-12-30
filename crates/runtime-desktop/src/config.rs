@@ -24,6 +24,8 @@ pub struct LauncherConfig {
    pub auto_start:         bool,
    /// Windows opens Discord in the tray at login.
    pub start_minimized:    bool,
+   /// Route Windows links and login commands through Sunbird.
+   pub redirect_discord:   bool,
    /// The launcher downloads a newer loader before each start.
    pub auto_update:        bool,
    /// The loader rewrites `build_expiry`'s state so the build never reads
@@ -43,6 +45,7 @@ impl Default for LauncherConfig {
          onboarded:          false,
          auto_start:         true,
          start_minimized:    false,
+         redirect_discord:   false,
          auto_update:        true,
          patch_build_expiry: true,
          developer_mode:     false,
@@ -73,6 +76,7 @@ impl LauncherConfig {
             "onboarded" => config.onboarded = value,
             "auto_start" => config.auto_start = value,
             "start_minimized" => config.start_minimized = value,
+            "redirect_discord" => config.redirect_discord = value,
             "auto_update" => config.auto_update = value,
             "patch_build_expiry" => config.patch_build_expiry = value,
             "developer_mode" => config.developer_mode = value,
@@ -85,10 +89,12 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\n\
+          redirect_discord={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
+         self.redirect_discord,
          self.auto_update,
          self.patch_build_expiry,
          self.developer_mode
@@ -217,7 +223,21 @@ fn persist_channel(
 
 /// Saves the current config, logging and toasting what failed.
 pub fn save_or_report() {
-   if let Err(err) = save() {
+   report_save(save());
+}
+
+/// Save the redirect preference without changing Sunbird's login entry.
+#[cfg(windows)]
+pub fn save_preferences_only() {
+   let result = {
+      let _writing = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+      write(load())
+   };
+   report_save(result);
+}
+
+fn report_save(result: Result<(), String>) {
+   if let Err(err) = result {
       log::warn!("launcher.conf: {err}");
       phoenix_ui_desktop::toast(&format!("Could not save Sunbird's startup settings: {err}"));
    }
@@ -267,6 +287,7 @@ mod tests {
          !defaults.onboarded
             && defaults.auto_start
             && !defaults.start_minimized
+            && !defaults.redirect_discord
             && defaults.auto_update
             && defaults.patch_build_expiry
             && !defaults.developer_mode
@@ -280,6 +301,7 @@ mod tests {
          onboarded:          true,
          auto_start:         false,
          start_minimized:    true,
+         redirect_discord:   true,
          auto_update:        false,
          patch_build_expiry: false,
          developer_mode:     true,

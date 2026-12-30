@@ -27,7 +27,6 @@ use std::{
       Instant,
    },
 };
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::{
    cell::RefCell,
    rc::Rc,
@@ -306,21 +305,18 @@ pub enum SendAction {
 /// What the gateway hooks did to an event, for the observers `libdiscord`
 /// notifies after its reducer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub enum ObserverAction {
    Pass,
    Drop,
    Replace(Rc<str>),
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct Rewrite {
    name:   String,
    data:   usize,
    action: ObserverAction,
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 thread_local! {
    static REWRITE: RefCell<Option<Rewrite>> = const { RefCell::new(None) };
 }
@@ -328,7 +324,6 @@ thread_local! {
 /// What [`run_detour`] did on this thread to the event `name` whose payload
 /// Discord holds at `data`.
 #[must_use]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn observer_action(name: &[u8], data: *const u8) -> ObserverAction {
    REWRITE.with_borrow(|rewrite| {
       match rewrite {
@@ -340,7 +335,6 @@ pub fn observer_action(name: &[u8], data: *const u8) -> ObserverAction {
    })
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn record_rewrite(name: &str, event: &GatewayEvent, action: ObserverAction) {
    REWRITE.set(Some(Rewrite {
       name: name.to_owned(),
@@ -1069,7 +1063,6 @@ unsafe fn run_detour(
    ctx: *mut c_void,
    fallback: Option<GatewayHandler>,
 ) -> HandlerResult {
-   #[cfg(not(any(target_os = "android", target_os = "ios")))]
    REWRITE.set(None);
    let gateway = GATEWAY
       .get()
@@ -1107,7 +1100,6 @@ unsafe fn run_detour(
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
    let replace = |json: &str, notify: bool| {
       if notify {
-         #[cfg(not(any(target_os = "android", target_os = "ios")))]
          record_rewrite(name, event, ObserverAction::Replace(json.into()));
       }
       call(&GatewayEvent {
@@ -1125,7 +1117,6 @@ unsafe fn run_detour(
          return result;
       },
       Arrival::Spent => {
-         #[cfg(not(any(target_os = "android", target_os = "ios")))]
          record_rewrite(name, event, ObserverAction::Drop);
          return HandlerResult::ok(gateway.ok);
       },
@@ -1157,7 +1148,6 @@ unsafe fn run_detour(
    let (before, parsed) = before_all(state, owners, id, name, data);
    let (result, data) = match &before {
       Before::Drop => {
-         #[cfg(not(any(target_os = "android", target_os = "ios")))]
          record_rewrite(name, event, ObserverAction::Drop);
          HANDLING.set(None);
          return HandlerResult::ok(gateway.ok);

@@ -3,7 +3,7 @@
 //! The event set is never compiled in.
 //! [`GatewayRegistry`](registry::GatewayRegistry) walks the target's registry
 //! at load time by event name, so a new Discord build brings its own events and
-//! needs no table entry. `cargo run -p sigscan -- libapp.so`
+//! needs no table entry. `cargo run -p sigscan -- Discord.exe`
 //! dumps what it finds.
 
 use std::ffi::c_void;
@@ -12,7 +12,6 @@ use std::ffi::c_void;
 pub mod index;
 #[cfg(desktop_locators)]
 pub mod layout;
-pub mod ios;
 pub mod locate;
 pub mod registry;
 
@@ -51,20 +50,8 @@ pub struct StaffField {
 
 /// Libraries that carry the gateway registry, Phoenix's and the stand-in's,
 /// in order of preference.
-///
-/// From 358207 Android's guest lives in `libapp.so`, which the still-loaded
-/// `liblibdiscord_wasm_host.so` opens.
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "ios",
-   target_os = "macos",
-   target_os = "linux"
-)))]
-pub const LIBRARIES: &[&str] = &["libapp.so", "liblibdiscord_wasm_host.so", "libstand_in.so"];
 #[cfg(target_os = "linux")]
 pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libstand_in.so"];
-#[cfg(target_os = "ios")]
-pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
 #[cfg(target_os = "macos")]
 pub const LIBRARIES: &[&str] = &[
    "Discord",

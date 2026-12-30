@@ -1,6 +1,4 @@
-//! `libphoenix.so` / `phoenix.dll`, injected through `DT_NEEDED` on Android,
-//! as a dylib on iOS, or loaded into Desktop Phoenix on Windows and, through
-//! `LD_PRELOAD` on Linux and `DYLD_INSERT_LIBRARIES` on macOS.
+//! Desktop loader for Windows, macOS and Linux.
 //!
 //! On Unix the constructor runs once the host library is mapped and relocated.
 //! Desktop hooks Discord synchronously, from an APC queued by `DllMain` or the
@@ -11,7 +9,6 @@
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
-#[cfg(target_os = "android")] mod faults;
 
 use std::{
    env,
@@ -22,12 +19,7 @@ use std::{
    path::PathBuf,
 };
 
-use phoenix_runtime::{
-   Error,
-   Plugin,
-   Started,
-   console::Tee,
-};
+use phoenix_runtime::console::Tee;
 
 #[cfg(unix)]
 #[used]
@@ -95,18 +87,6 @@ extern "C" fn init() {
    if macos::claim() {
       desktop();
    }
-   #[cfg(target_os = "ios")]
-   {
-      logging();
-      phoenix_runtime_mobile::force_engine();
-      ios::start_with_phoenix();
-   }
-   #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
-   {
-      logging();
-      phoenix_runtime::native::load_early(&home());
-      run();
-   }
 }
 
 /// Hooks Discord before its own code runs, since Desktop Phoenix settles on
@@ -133,13 +113,15 @@ fn desktop() {
    }
    let started = std::time::Instant::now();
    match panic::catch_unwind(AssertUnwindSafe(|| {
-      phoenix_runtime_desktop::prepare(&home())
+      let home = home();
+      phoenix_runtime_desktop::prepare(&home)?;
+      phoenix_runtime::native::load_early(&home);
+      Ok::<_, phoenix_runtime::Error>(())
    })) {
       Ok(Ok(())) => {},
       Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
       Err(_) => log::error!("phoenix panicked while hooking Discord"),
    }
-   phoenix_runtime::native::load_early(&home());
    log::info!("hooked Discord in {:?}", started.elapsed());
    let _ = std::thread::Builder::new()
       .name("sunbird-init".to_owned())
@@ -151,16 +133,14 @@ fn run() {
    // plugins, not the app.
    match panic::catch_unwind(AssertUnwindSafe(|| {
       let home = home();
-      #[cfg(target_os = "android")]
-      let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
-      #[cfg(all(unix, not(target_os = "android")))]
-      let plugins = unix::read_bundle(&home).unwrap_or_else(|err| {
+      #[cfg(unix)]
+      let plugins = unix::read_bundle().unwrap_or_else(|err| {
          log::error!("plugin bundle: {err}");
          Vec::new()
       });
       #[cfg(not(unix))]
       let plugins = Vec::new();
-      start(home, plugins)
+      phoenix_runtime_desktop::start(home, plugins)
    })) {
       Ok(Ok(started)) => {
          log::info!(
@@ -177,37 +157,9 @@ fn run() {
    }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
-fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-   phoenix_runtime_mobile::start(home, bundled)
-}
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-   phoenix_runtime_desktop::start(home, bundled)
-}
-
-#[cfg(not(any(
-   target_os = "android",
-   target_os = "ios",
-   target_os = "macos",
-   windows,
-   target_os = "linux"
-)))]
-fn start(_home: PathBuf, _bundled: Vec<Plugin>) -> Result<Started, Error> {
-   Err(Error::NoTarget)
-}
-
 fn home() -> PathBuf {
    if let Some(home) = env::var_os("PHOENIX_HOME") {
       return PathBuf::from(home);
-   }
-   #[cfg(target_os = "ios")]
-   {
-      // Beside Phoenix's `store`, which `files_dir` expects to be the parent.
-      env::var_os("HOME")
-         .map_or_else(env::temp_dir, PathBuf::from)
-         .join("Library/Application Support/phoenix")
    }
    #[cfg(target_os = "linux")]
    {
@@ -242,25 +194,6 @@ fn home() -> PathBuf {
       );
       data.join("sunbird")
    }
-   #[cfg(all(
-      unix,
-      not(any(target_os = "ios", target_os = "macos", target_os = "linux"))
-   ))]
-   {
-      // /proc/self/cmdline starts with the package name, plus `:process` for
-      // secondary processes.
-      let package = std::fs::read("/proc/self/cmdline")
-         .ok()
-         .and_then(|cmdline| {
-            let name = cmdline.split(|byte| *byte == 0).next()?.to_vec();
-            String::from_utf8(name).ok()
-         })
-         .map_or_default(|name| name.split(':').next().unwrap_or_default().to_owned());
-      // SAFETY: `getuid` has no preconditions.
-      let user = unsafe { libc::getuid() } / 100_000;
-      let lib_path = unix::library_path().and_then(|path| path.to_str().ok());
-      android_files_dir(&package, user, lib_path).join("phoenix")
-   }
    #[cfg(windows)]
    {
       // Sits directly under Phoenix's data folder so its parent matches the
@@ -291,14 +224,8 @@ mod unix {
          CStr,
          c_void,
       },
-      fs::{
-         self,
-         File,
-      },
-      io::{
-         ErrorKind,
-         Read,
-      },
+      fs,
+      io::ErrorKind,
       path::Path,
    };
 
@@ -315,11 +242,6 @@ mod unix {
       PLUGIN_BUNDLE,
       WASM_SUFFIX,
    };
-   use zip::{
-      ZipArchive,
-      result::ZipError,
-   };
-
    /// This library's path as the dynamic loader opened it.
    pub fn library_path() -> Option<&'static CStr> {
       let mut info = libc::Dl_info {
@@ -338,43 +260,16 @@ mod unix {
       Some(unsafe { CStr::from_ptr(info.dli_fname) })
    }
 
-   /// Reads [`PLUGIN_BUNDLE`] from beside this library. Android maps native
-   /// libraries straight out of the APK, so `dladdr` names
-   /// `<apk>!/lib/<abi>/...` and the bundle is a stored entry in the same
-   /// split.
-   pub fn read_bundle(home: &Path) -> misstep::Result<Vec<Plugin>> {
-      #[cfg(not(target_os = "android"))]
-      let _ = home;
+   /// Reads [`PLUGIN_BUNDLE`] from beside this library.
+   pub fn read_bundle() -> misstep::Result<Vec<Plugin>> {
       let Some(path) = library_path() else {
          return Ok(Vec::new());
       };
-      let path = path.to_str()?;
-
-      let bytes = if let Some((apk, inner)) = path.split_once("!/") {
-         let dir = inner.rsplit_once('/').map_or("", |(dir, _)| dir);
-         let mut archive =
-            ZipArchive::new(File::open(apk).with_context(|| format!("opening {apk}"))?)?;
-         let mut entry = match archive.by_name(&format!("{dir}/{PLUGIN_BUNDLE}")) {
-            Ok(entry) => entry,
-            Err(ZipError::FileNotFound) => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-         };
-         let mut bytes = Vec::new();
-         entry.read_to_end(&mut bytes)?;
-         bytes
-      } else {
-         match fs::read(Path::new(path).with_file_name(PLUGIN_BUNDLE)) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-         }
+      let bytes = match fs::read(Path::new(path.to_str()?).with_file_name(PLUGIN_BUNDLE)) {
+         Ok(bytes) => bytes,
+         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+         Err(err) => return Err(err.into()),
       };
-      #[cfg(target_os = "android")]
-      if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
-         let selected = serde_json::from_slice(&bytes)?;
-         phoenix_runtime::initial_plugins::prepare(home, selected, Vec::new())?;
-         return Ok(Vec::new());
-      }
       let sources = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
       let plugins = sources
          .into_iter()
@@ -395,12 +290,6 @@ mod unix {
             })
          })
          .collect::<misstep::Result<Vec<_>>>()?;
-      #[cfg(target_os = "android")]
-      {
-         phoenix_runtime::initial_plugins::prepare(home, Vec::new(), plugins)?;
-         Ok(Vec::new())
-      }
-      #[cfg(not(target_os = "android"))]
       Ok(plugins)
    }
 }
@@ -735,62 +624,6 @@ mod macos {
    }
 }
 
-#[cfg(target_os = "ios")]
-mod ios {
-   use std::{
-      ffi::{
-         CStr,
-         c_void,
-      },
-      sync::atomic::{
-         AtomicBool,
-         Ordering,
-      },
-   };
-
-   unsafe extern "C" {
-      fn _dyld_register_func_for_add_image(added: extern "C" fn(*const c_void, isize));
-   }
-
-   static STARTED: AtomicBool = AtomicBool::new(false);
-
-   /// The loader is a dependency of the app's executable, so its constructor
-   /// can run before dyld maps `PhoenixFatClient`. dyld calls `added` for
-   /// every image already mapped and for each one mapped later.
-   pub fn start_with_phoenix() {
-      // SAFETY: `added` lives as long as the process.
-      unsafe { _dyld_register_func_for_add_image(added) };
-   }
-
-   extern "C" fn added(header: *const c_void, _slide: isize) {
-      let mut info = libc::Dl_info {
-         dli_fname: std::ptr::null(),
-         dli_fbase: std::ptr::null_mut(),
-         dli_sname: std::ptr::null(),
-         dli_saddr: std::ptr::null_mut(),
-      };
-      // SAFETY: `header` is the Mach-O header of an image dyld just added.
-      if unsafe { libc::dladdr(header, &raw mut info) } == 0 || info.dli_fname.is_null() {
-         return;
-      }
-      // SAFETY: dli_fname is NUL-terminated and lives as long as the image.
-      let path = unsafe { CStr::from_ptr(info.dli_fname) };
-      if !path.to_bytes().ends_with(b"/PhoenixFatClient") || STARTED.swap(true, Ordering::AcqRel) {
-         return;
-      }
-      // dyld holds its lock while it runs this, and starting walks its image
-      // list.
-      if let Err(err) = std::thread::Builder::new()
-         .name("phoenix-start".to_owned())
-         .spawn(super::run)
-      {
-         log::error!("phoenix could not start a thread: {err}");
-      }
-   }
-}
-
-/// To the unified log, where `log stream --predicate 'process == "Discord"'`
-/// shows it, since a launched app's stderr goes nowhere.
 #[cfg(target_vendor = "apple")]
 fn logging() {
    struct Syslog;
@@ -826,22 +659,7 @@ fn logging() {
    std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 }
 
-#[cfg(target_os = "android")]
-fn logging() {
-   let config = android_logger::Config::default()
-      .with_tag("phoenix")
-      .with_max_level(log::LevelFilter::Info);
-   let logger = Tee(android_logger::AndroidLogger::new(config));
-   if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
-      log::set_max_level(log::LevelFilter::Info);
-   }
-   // The default hook writes to stderr, which Android discards, so a worker
-   // thread would die with no trace.
-   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
-   faults::install();
-}
-
-#[cfg(not(any(target_os = "android", target_vendor = "apple")))]
+#[cfg(not(target_vendor = "apple"))]
 fn logging() {
    use std::io::Write as _;
 
@@ -870,86 +688,5 @@ fn logging() {
 
    if log::set_logger(&Tee(Stderr)).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
-   }
-}
-
-/// Resolves Android's app `files` directory before `Application` exists:
-/// adopted SD card (`/mnt/expand/<uuid>/user/<uid>/<pkg>/files`, taken from
-/// this library's own path because `/mnt/expand` is not listable), then
-/// secondary-user `/data/user/<uid>/<pkg>/files`, falling back to
-/// `/data/data/<pkg>/files`.
-#[cfg(all(
-   unix,
-   not(any(target_os = "ios", target_os = "linux", target_os = "macos"))
-))]
-fn android_files_dir(package: &str, user: u32, lib_path: Option<&str>) -> PathBuf {
-   android_files_dir_with(package, user, lib_path, std::path::Path::is_dir)
-}
-
-#[cfg(any(
-   test,
-   all(
-      unix,
-      not(any(target_os = "ios", target_os = "linux", target_os = "macos"))
-   )
-))]
-fn android_files_dir_with(
-   package: &str,
-   user: u32,
-   lib_path: Option<&str>,
-   is_dir: impl Fn(&std::path::Path) -> bool,
-) -> PathBuf {
-   if let Some(uuid) = lib_path
-      .and_then(|path| path.strip_prefix("/mnt/expand/"))
-      .and_then(|rest| rest.split('/').next())
-      .filter(|uuid| !uuid.is_empty() && *uuid != "." && *uuid != "..")
-   {
-      let data = PathBuf::from(format!("/mnt/expand/{uuid}/user/{user}/{package}"));
-      if is_dir(&data) {
-         return data.join("files");
-      }
-   }
-   if user != 0 {
-      let data = PathBuf::from(format!("/data/user/{user}/{package}"));
-      if is_dir(&data) {
-         return data.join("files");
-      }
-   }
-   PathBuf::from(format!("/data/data/{package}/files"))
-}
-
-#[cfg(test)]
-mod tests {
-   use std::path::{
-      Path,
-      PathBuf,
-   };
-
-   use super::android_files_dir_with;
-
-   #[test]
-   fn resolves_adopted_sd_card_and_work_profile_paths() {
-      let sd_lib = Some("/mnt/expand/abc-123/app/~~hash/com.discord.phoenix-1/lib/arm64/libplm.so");
-      let sd = android_files_dir_with("com.discord.phoenix", 0, sd_lib, |path| {
-         path == Path::new("/mnt/expand/abc-123/user/0/com.discord.phoenix")
-      });
-      assert_eq!(
-         sd,
-         PathBuf::from("/mnt/expand/abc-123/user/0/com.discord.phoenix/files")
-      );
-
-      let work = android_files_dir_with("com.discord.phoenix", 10, None, |path| {
-         path == Path::new("/data/user/10/com.discord.phoenix")
-      });
-      assert_eq!(
-         work,
-         PathBuf::from("/data/user/10/com.discord.phoenix/files")
-      );
-
-      let internal = android_files_dir_with("com.discord.phoenix", 0, None, |_| false);
-      assert_eq!(
-         internal,
-         PathBuf::from("/data/data/com.discord.phoenix/files")
-      );
    }
 }

@@ -30,7 +30,6 @@ use super::{
    native_select,
    plugins,
    register_action,
-   themes,
 };
 use crate::modal::{
    PageField,
@@ -74,10 +73,6 @@ pub(super) fn render(
          let search = crate::modal::search_field(app, window, SearchScope::Catalog);
          let installed: HashSet<String> = all.iter().map(|plugin| plugin.name.clone()).collect();
          catalog::render_tab(b, column, &installed, ui, search)
-      },
-      Tab::Themes => {
-         let search = crate::modal::search_field(app, window, SearchScope::Themes);
-         themes::render_tab(b, column, search)
       },
    };
 
@@ -239,7 +234,7 @@ pub(super) fn status_notice(b: &Builder, include_all: bool) -> Option<RawDiv> {
 /// The tab row shown when the native sidebar cannot host Sunbird's pages.
 fn tabs(b: &Builder, ui: &UiState) -> RawDiv {
    let mut bar = b.h_row(chrome::SPACE_SM, false);
-   for tab in Tab::ALL.into_iter().filter(|tab| tab.shown()) {
+   for tab in Tab::ALL {
       let variant = if ui.tab == tab {
          BtnVariant::Primary
       } else {

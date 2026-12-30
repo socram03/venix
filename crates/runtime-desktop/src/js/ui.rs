@@ -4007,8 +4007,8 @@ pub fn desktop_patch_api<'js>(
       )?,
    )?;
    api.set("commands", commands::object(ctx, plugin)?)?;
-   api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
-   api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
+   api.set("fonts", crate::js::themes::fonts(ctx)?)?;
+   api.set("themes", crate::js::themes::object(ctx)?)?;
    api.set("spotify", spotify_object(ctx, plugin)?)?;
    api.set("ui", desktop_ui_object(ctx, plugin)?)
 }

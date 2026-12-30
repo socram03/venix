@@ -1113,11 +1113,11 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
-    /// `.theme.css` and `.theme.json` themes, on Desktop Phoenix and on phones.
+    /// Theme compatibility API. Check `supported()` before use.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
     readonly spotify?: Spotify;
-    /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+    /// Font compatibility API. Check `supported()` before use.
     readonly fonts?: Fonts;
   }
 
@@ -1135,9 +1135,7 @@ declare namespace Phoenix {
     freeListenAlong?(): Remover;
   }
 
-  /// Installed font family names, like `"Pretendard"`. An empty or missing one keeps Discord's.
-  /// A family the system doesn't have falls back to its UI font. Unloading the plugin that set
-  /// them brings back Discord's.
+  /// Venix returns false from `supported()` and an empty list. `set()` throws.
   interface Fonts {
     /// Whether this Discord build's text system could be hooked.
     supported(): boolean;
@@ -1174,11 +1172,8 @@ declare namespace Phoenix {
     value: number | string | boolean;
   }
 
-  /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
-  /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
-  /// in a `.theme.css` or `.theme.json` file. Phones also take Vendetta and Bunny themes and
-  /// color every slot a file names, but no `--radius-scale`. Unloading the plugin that applied one
-  /// brings back Discord's colors.
+  /// Venix returns false from `supported()` and an empty list. Opening the folder
+  /// remains available. Applying a file or accessing its parameters throws.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
@@ -1194,7 +1189,7 @@ declare namespace Phoenix {
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
     clear(): void;
-    /// Opens the themes folder in the file manager. Throws on phones, which have none.
+    /// Opens the themes folder in the file manager.
     openThemesDir(): void;
     /// The `@param` settings of a theme from `list()`, read from its file now. Throws when the
     /// file can't be read. Desktop only.
@@ -1278,8 +1273,8 @@ declare namespace Phoenix {
   }
 
   interface Bridge {
-    /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
-    /// `docs/phoenix-356207.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
+    /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs.
+    /// Keys in `args` may be numeric `hh.jb` field IDs as strings
     /// (e.g. `"421"`) or known Phoenix prop names.
     invoke(
       moduleId: number,

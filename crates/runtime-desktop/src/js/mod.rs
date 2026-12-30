@@ -2,7 +2,6 @@
 //! accessories, and `phoenix.native` for the console.
 
 pub mod commands;
-pub mod fonts;
 pub mod native;
 pub mod themes;
 pub mod ui;
@@ -31,10 +30,6 @@ use crate::{
          DesktopAction,
          DesktopMember,
       },
-   },
-   looks::{
-      self,
-      Owner,
    },
    members::Place,
    server_tooltip,
@@ -288,7 +283,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    holds::forget(name);
    commands::unload(&registry, name);
-   looks::release(&Owner::Js(name.to_owned()));
 }
 
 fn unload_venix(name: &str) {

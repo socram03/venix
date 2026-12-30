@@ -1,13 +1,8 @@
-//! Phoenix's pending message actions, which delete your own message on desktop
-//! since 2498 and on Android.
-//!
-//! Desktop hides the row when recording the pending delete. Android keeps it
-//! until the server confirms the delete. Both remove it outside the gateway,
-//! including when replaying pending actions at startup.
+//! Desktop hides a message as soon as a pending delete is recorded, including
+//! when replaying pending actions at startup. This happens outside the gateway.
 
 use std::fmt;
 
-use super::Family;
 use crate::{
    Found,
    index::{
@@ -68,7 +63,7 @@ impl fmt::Display for PendingDelete {
 /// (all but one async body on macOS from 2.0.101056) and none of which is
 /// such a function. The removal is shared by startup replay and the normal
 /// confirm path, sometimes through a platform-specific wrapper.
-pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
+pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    let keyed = key_users(ix);
    let save = keyed
       .iter()
@@ -117,7 +112,7 @@ pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
       .iter()
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   let mut removes = removal_candidates(ix, family, &replay, &replayed, &messages, &steps);
+   let mut removes = removal_candidates(ix, &replay, &replayed, &messages, &steps);
    if removes.is_empty() {
       removes = confirmed_removes(ix, &replay, &replayed, &messages, &steps);
    }
@@ -157,7 +152,6 @@ pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
 
 fn removal_candidates(
    ix: &Index<'_>,
-   family: Family,
    replay: &Func<'_>,
    replayed: &[usize],
    messages: &[usize],
@@ -183,21 +177,9 @@ fn removal_candidates(
       let outside = others().any(|caller| !steps.contains(&caller.start));
       if callers.len() == 2 && !outside {
          direct.push(callee);
-      } else if family == Family::Desktop && outside {
+      } else if outside {
          // macOS x86-64 inlines the wrapper into other confirm paths.
          alternate.push(callee);
-      } else if family == Family::Mobile && !outside {
-         // Android has one wrapper outside messages.rs, in the record flow.
-         let mut wrappers = callers
-            .iter()
-            .filter(|caller| !messages.contains(&caller.start));
-         if wrappers
-            .next()
-            .is_some_and(|wrapper| steps.contains(&wrapper.start))
-            && wrappers.next().is_none()
-         {
-            alternate.push(callee);
-         }
       }
    }
    let mut removes = if direct.is_empty() { alternate } else { direct };

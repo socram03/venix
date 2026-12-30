@@ -1,7 +1,7 @@
 //! What a platform crate gives the core: its HTTP stack, its view of
 //! Phoenix's cache, its share of the `phoenix` API and its way of telling the
-//! user things. `phoenix-runtime-mobile` and `phoenix-runtime-desktop`
-//! implement it and pass it to [`crate::start`].
+//! user things. `phoenix-runtime-desktop` implements it and
+//! passes it to [`crate::start`].
 
 use std::{
    ffi::c_void,
@@ -1288,7 +1288,7 @@ pub trait Platform: Sync {
    /// Whether all gateway and history traffic belongs to this one user.
    /// A platform serving multiple accounts must verify that it has just one.
    fn only_account(&self, _user: u64) -> bool {
-      cfg!(any(target_os = "android", target_os = "ios"))
+      false
    }
 
    /// The OS and CPU plugins are matched against, as `std::env::consts`

@@ -33,9 +33,7 @@ const DELETE: u64 = u64::MAX;
 /// `found` is of the running 64-bit client, and `attach` returns code that
 /// runs its target's original body.
 pub unsafe fn install(found: PendingDelete, attach: impl Fn(usize, usize) -> Option<usize>) {
-   if !cfg!(target_os = "android")
-      && let Some(record) = attach(found.record, record_detour as *const () as usize)
-   {
+   if let Some(record) = attach(found.record, record_detour as *const () as usize) {
       // SAFETY: the trampoline runs the record, which has this ABI.
       let _ = RECORD.set(unsafe { std::mem::transmute::<usize, RecordFn>(record) });
    }

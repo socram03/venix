@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -17,8 +18,6 @@ interface Profile {
   officialWasmPlugins: string[];
   pluginsJson: {
     settings?: Record<string, Record<string, unknown>>;
-    staff?: boolean;
-    remote_shell?: boolean;
   };
 }
 
@@ -40,8 +39,11 @@ function parseArgs(): { home?: string; autoUpdate?: boolean } {
   let autoUpdate: boolean | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === "--home" && args[i + 1]) {
+    if (arg === "--home") {
       home = args[i + 1];
+      if (!home?.trim() || home.startsWith("--")) {
+        throw new Error("--home requires a Sunbird directory");
+      }
       i += 1;
     } else if (arg === "--auto-update") {
       autoUpdate = true;
@@ -52,24 +54,38 @@ function parseArgs(): { home?: string; autoUpdate?: boolean } {
   return { home, autoUpdate };
 }
 
-function detectSunbirdHome(): string {
-  if (process.platform === "darwin") {
-    const base =
-      process.env.LIBDISCORD_DATA_DIR ||
-      join(homedir(), "Library", "Application Support", "libdiscord");
-    return join(base, "sunbird");
+export function resolveSunbirdHome(
+  home: string | undefined,
+  platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (home) return resolve(home);
+  if (env.LIBDISCORD_DATA_DIR) return resolve(env.LIBDISCORD_DATA_DIR, "sunbird");
+  if (platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "libdiscord", "sunbird");
   }
-  if (process.platform === "win32") {
-    for (const custom of ["S:\\Apps\\Sunbird\\data", "D:\\Apps\\Sunbird\\data"]) {
-      if (existsSync(custom)) return custom;
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA;
+    if (!local) throw new Error("LOCALAPPDATA is unset. Pass --home <Sunbird directory>.");
+    const candidates = [join(local, "DiscordPhoenix", "sunbird")];
+    // Match crates/inject/src/channel.rs after Discord migrates a channel's data.
+    for (const base of [local, join(local, "Programs")]) {
+      for (const channel of ["Discord", "DiscordPTB", "DiscordCanary"]) {
+        const root = join(base, channel);
+        const moved = `${root}-PhoenixData`;
+        const data = isDirectory(moved) ? moved : join(root, "phoenix");
+        candidates.push(join(data, "sunbird"));
+      }
     }
-    const appData = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
-    return join(appData, "libdiscord", "sunbird");
+    const homes = candidates.filter(isDirectory);
+    if (homes.length === 1 && homes[0]) return homes[0];
+    throw new Error(`Found ${homes.length} Sunbird directories. Pass --home <Sunbird directory>.`);
   }
-  const base =
-    process.env.LIBDISCORD_DATA_DIR ||
-    join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "libdiscord");
-  return join(base, "sunbird");
+  return resolve(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "libdiscord", "sunbird");
+}
+
+function isDirectory(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
 function readJsonOr<T>(path: string, fallback: T): T {
@@ -126,11 +142,32 @@ function updateLauncherConf(confPath: string, autoUpdate: boolean): void {
   writeFileSync(confPath, `${filtered.join("\n")}\n`, "utf8");
 }
 
+export function syncSettings(home: string, settings: Profile["pluginsJson"]["settings"]): void {
+  const pluginsJsonPath = join(home, "plugins.json");
+  const current = readJsonOr<{
+    disabled?: string[];
+    enabled?: string[];
+    settings?: Record<string, Record<string, unknown>>;
+  }>(pluginsJsonPath, { disabled: [], enabled: [], settings: {} });
+  const mergedSettings: Record<string, Record<string, unknown>> = {
+    ...(current.settings ?? {}),
+  };
+  for (const [plugin, values] of Object.entries(settings ?? {})) {
+    mergedSettings[plugin] = { ...(mergedSettings[plugin] ?? {}), ...values };
+  }
+  writeJson(pluginsJsonPath, {
+    ...current,
+    disabled: current.disabled ?? [],
+    enabled: current.enabled ?? [],
+    settings: mergedSettings,
+  });
+}
+
 async function main(): Promise<void> {
   const root = resolve(import.meta.dir, "..");
   const profile = JSON.parse(readFileSync(join(root, "profile.json"), "utf8")) as Profile;
   const opts = parseArgs();
-  const home = resolve(opts.home ?? detectSunbirdHome());
+  const home = resolveSunbirdHome(opts.home);
   const pluginsDir = join(home, "plugins");
   mkdirSync(pluginsDir, { recursive: true });
 
@@ -191,30 +228,7 @@ async function main(): Promise<void> {
   }
 
   // 5. Merge plugins.json settings without clobbering unrelated local state.
-  const pluginsJsonPath = join(home, "plugins.json");
-  const current = readJsonOr<{
-    disabled?: string[];
-    enabled?: string[];
-    settings?: Record<string, Record<string, unknown>>;
-    staff?: boolean;
-    remote_shell?: boolean;
-  }>(pluginsJsonPath, { disabled: [], enabled: [], settings: {} });
-  const mergedSettings: Record<string, Record<string, unknown>> = {
-    ...(current.settings ?? {}),
-  };
-  for (const [plugin, values] of Object.entries(profile.pluginsJson.settings ?? {})) {
-    mergedSettings[plugin] = { ...(mergedSettings[plugin] ?? {}), ...values };
-  }
-  writeJson(pluginsJsonPath, {
-    ...current,
-    disabled: current.disabled ?? [],
-    enabled: current.enabled ?? [],
-    settings: mergedSettings,
-    ...(profile.pluginsJson.staff !== undefined ? { staff: profile.pluginsJson.staff } : {}),
-    ...(profile.pluginsJson.remote_shell !== undefined
-      ? { remote_shell: profile.pluginsJson.remote_shell }
-      : {}),
-  });
+  syncSettings(home, profile.pluginsJson.settings);
 
   if (opts.autoUpdate !== undefined) {
     updateLauncherConf(join(home, "launcher.conf"), opts.autoUpdate);
@@ -225,4 +239,4 @@ async function main(): Promise<void> {
   );
 }
 
-await main();
+if (import.meta.main) await main();

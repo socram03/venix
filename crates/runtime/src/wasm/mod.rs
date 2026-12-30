@@ -451,25 +451,6 @@ pub fn host() -> Option<&'static Host> {
    HOST.get()
 }
 
-/// Android added `membarrier` to the app seccomp allowlist in API 29
-/// (Android 10). Earlier 64-bit devices kill the process with `SIGSYS` when
-/// Cranelift flushes a newly published JIT image's pipeline.
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-fn android_needs_pulley() -> bool {
-   const MEMBARRIER_API: u32 = 29;
-   let mut value = [0u8; 92];
-   // SAFETY: `ro.build.version.sdk` is NUL-terminated and `value` holds
-   // Bionic's `PROP_VALUE_MAX` (92) bytes.
-   let len = unsafe {
-      libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr().cast())
-   };
-   usize::try_from(len)
-      .ok()
-      .and_then(|len| std::str::from_utf8(&value[..len]).ok())
-      .and_then(|sdk| sdk.trim().parse::<u32>().ok())
-      .is_some_and(|api| api < MEMBARRIER_API)
-}
-
 /// Starts the engine. Plugins load afterwards through [`Host::load`].
 pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    if let Some(host) = HOST.get() {
@@ -490,32 +471,7 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
       .concurrency_support(true)
       .epoch_interruption(true)
       .max_wasm_stack(256 << 10);
-   // At 128 MiB per plugin, armv7's 4 GiB address space failed the mmap
-   // after 12 plugins, so 32-bit keeps wasmtime's 10 MiB default.
-   if cfg!(target_pointer_width = "64") {
-      config.memory_reservation(128 << 20);
-   }
-   // iOS forbids writable executable pages, and Android before API 29
-   // (Android 10) kills the process with SIGSYS on the `membarrier` syscall
-   // Cranelift's aarch64 icache flush calls, so both run Pulley bytecode.
-   let pulley = if cfg!(target_pointer_width = "32") {
-      Some("pulley32")
-   } else if cfg!(target_os = "ios") {
-      config.signals_based_traps(false);
-      Some("pulley64")
-   } else {
-      #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-      {
-         android_needs_pulley().then_some("pulley64")
-      }
-      #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
-      {
-         None
-      }
-   };
-   if let Some(pulley) = pulley {
-      config.target(pulley).map_err(failed("engine"))?;
-   }
+   config.memory_reservation(128 << 20);
    let engine = Engine::new(&config).map_err(failed("engine"))?;
    let mut linker = Linker::new(&engine);
    bindings::Plugin::add_to_linker::<Guest, HasSelf<Guest>>(&mut linker, |guest| guest)
@@ -577,12 +533,6 @@ impl Host {
       found: &BTreeMap<String, std::io::Result<(Source, Vec<u8>)>>,
       saved: &SavedChoices,
    ) {
-      // Android loads plugins in the library's constructor, under the linker's
-      // lock, which a compiler panic unwinding on another thread would wait on
-      // forever while the constructor waits for that thread.
-      if cfg!(target_os = "android") {
-         return;
-      }
       // Largest first, so the slowest compile never starts last.
       let mut plugins = found
          .iter()
@@ -1381,12 +1331,7 @@ impl Plugin {
 
    fn info(&self) -> PluginInfo {
       let specs = lock(&self.shared.specs).clone();
-      // Phones have no keyboard shortcuts to change.
-      let shortcuts = if cfg!(any(target_os = "android", target_os = "ios")) {
-         Vec::new()
-      } else {
-         lock(&self.shared.shortcuts).clone()
-      };
+      let shortcuts = lock(&self.shared.shortcuts).clone();
       let chosen = lock(&self.shared.chosen).clone();
       let state = match &*lock(&self.state) {
          Lifecycle::Unsupported { requested } => PluginState::Unsupported { requested: *requested },
@@ -1477,6 +1422,18 @@ impl SavedChoices {
          },
          chosen:  self.settings.remove(name).unwrap_or_default(),
       }
+   }
+}
+
+/// Filter installed, default-on components before the desktop runtime starts.
+/// Read the same choices as the host without loading or running the components.
+pub fn retain_enabled(path: &Path, names: &mut Vec<&str>) {
+   match SavedChoices::read(path) {
+      Ok(saved) => names.retain(|name| saved.toggled(name) != Some(false)),
+      Err(err) => {
+         log::warn!("cannot determine enabled plugins: {err}");
+         names.clear();
+      },
    }
 }
 

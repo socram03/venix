@@ -10,10 +10,6 @@
   fenix,
   pluginPack,
   version,
-  # The site's other files, copied into web/plugins first so version.json lists them.
-  natives ? null,
-  # web/discord.json's mapped releases' desktop loaders, as scripts/old-loaders.sh unpacks them.
-  loaders ? null,
 }:
 
 let
@@ -107,17 +103,11 @@ stdenvNoCC.mkDerivation {
   };
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions (
-      [
-        scripts
-        ../web/plugins/platform-indicators
-        ../web/tools/bundle-plugins.ts
-      ]
-      ++ lib.optionals (natives != null) [
-        ../web/discord.json
-        ../crates/runtime/src/fetch.rs
-      ]
-    );
+    fileset = lib.fileset.unions [
+      scripts
+      ../web/plugins/platform-indicators
+      ../web/tools/bundle-plugins.ts
+    ];
   };
 
   strictDeps = true;
@@ -126,19 +116,10 @@ stdenvNoCC.mkDerivation {
     esbuild
   ];
   dontConfigure = true;
-  # version.json lists the CRC-32 of every file as bundle-plugins.ts wrote it.
   dontFixup = true;
   buildPhase = ''
     runHook preBuild
     cp ${wasm}/plugins/*.wasm web/plugins/
-  ''
-  + lib.optionalString (natives != null) ''
-    cp -r --no-preserve=mode ${natives}/. web/plugins/
-  ''
-  + lib.optionalString (loaders != null) ''
-    cp -r --no-preserve=mode ${loaders} web/loaders
-  ''
-  + ''
     node web/tools/bundle-plugins.ts --packed ${wasm}/manifests.jsonl
     runHook postBuild
   '';
@@ -147,7 +128,6 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out"
     cp -r web/plugins "$out/plugins"
-    if [ -e web/version.json ]; then cp web/version.json web/discord.json "$out/"; fi
     runHook postInstall
   '';
 }

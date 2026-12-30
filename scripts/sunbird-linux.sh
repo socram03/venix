@@ -239,7 +239,7 @@ crc32() { gzip -c <"\$1" | tail -c8 | od -An -N4 -tu4 | tr -d ' \\n'; }
 # "<release> <version> <crc>" of the loader version.json's discord_loaders
 # keeps for Discord build \$1 on platform \$2, the last release that ran on a
 # build the newest no longer does. The map comes last in version.json and
-# pretty-printed (web/tools/bundle-plugins.ts), one key per line.
+# pretty-printed (scripts/venix-release.py), one key per line.
 mapped() {
    printf '%s\n' "\$manifest" | awk -v build="\"\$1\":" -v key="\"\$2\":" '
       { line = \$0; gsub(/[ \t\r]/, "", line) }

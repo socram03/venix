@@ -414,16 +414,6 @@ pub unsafe fn children<'a>(div: *mut u8) -> Option<&'a [RawAnyElement]> {
    (!div.is_null()).then(|| &*unsafe { items(div.add(layout.div.children)) })
 }
 
-/// Which of `children` holds the `Div` at `div` in its arena allocation, where
-/// a `Div` element keeps it: a `Stateful<Div>` is that `Div` and keeps it in
-/// the same place. A `Div` a component renders is in an allocation of its own.
-pub fn holding(children: &[RawAnyElement], div: *const u8) -> Option<usize> {
-   let (_, offset) = div_shape()?;
-   children
-      .iter()
-      .position(|child| words(child)[1].wrapping_add(offset) == div.addr())
-}
-
 /// Puts `before` first and `after` last among `root`'s children, the rest
 /// hidden when `hidden`.
 ///

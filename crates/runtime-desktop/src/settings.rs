@@ -267,7 +267,7 @@ struct Group {
    kind:      usize,
    separator: u32,
    icons:     [u16; 4],
-   clicks:    [RcFnVtbl; 4],
+   clicks:    [RcFnVtbl; Tab::ALL.len()],
    /// The inlined push and the `Vec`'s offset from the category entry, where
    /// the sidebar has no push to hook.
    inline:    Option<(VecPusher, isize)>,
@@ -527,7 +527,6 @@ fn sidebar_group(
       page_clicked::<0> as *const c_void,
       page_clicked::<1> as *const c_void,
       page_clicked::<2> as *const c_void,
-      page_clicked::<3> as *const c_void,
    ];
    Some(Group {
       heading,
@@ -1119,15 +1118,8 @@ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
             && gpui::supports_accessories()
             && crate::modal::listens()
       });
-      // Each click selects its tab by position in `ALL`, so a hidden tab is
-      // skipped only after the zip. When `Sunbird` (`Tab::General`) is active,
-      // expand its native sub-navigation rail (`Overview` / `Startup` /
-      // `Developer`) directly beneath it, keeping `Plugins`, `Discover`, and
-      // `Themes` as sibling rows in the `SUNBIRD` category.
+      // Expand the selected General section beneath its sidebar row.
       for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
-         if !tab.shown() {
-            continue;
-         }
          push_page(push, list, rows, tab, icon, click);
          if tab == Tab::General
             && OPEN.load(Ordering::Acquire)
@@ -1194,7 +1186,7 @@ fn push_page(
 }
 
 /// Zero-sized mouse-down listener for the expanded Sunbird sidebar sub-nav
-/// items; the 1-based `Tab::ALL` index rides in `data`.
+/// items; the 1-based `SunbirdSection::ALL` index rides in `data`.
 static SUBNAV_CLICK_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: gpui::noop_drop as *const c_void,
    size:          0,
@@ -1339,7 +1331,8 @@ unsafe fn render_section(
       crate::redraw::capture(crate::redraw::Target::Settings, window);
    }
    if !app.is_null() {
-      // SAFETY: `app` is a live `&mut gpui::App` on the UI thread.
+      crate::elements::flush_pending();
+      // SAFETY: this render owns the live GPUI App on its UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
    }
    if !host_state.is_null() && !sret.is_null() {

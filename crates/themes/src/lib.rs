@@ -1,19 +1,13 @@
-//! Shared Sunbird theme parser, semantic token mapper, and persistence layer.
-//!
-//! Platform-agnostic core consumed by desktop (`ManaTheme` semantic engine),
-//! mobile, and the theme catalog / Settings UI.
+//! Palette resolution for the optional Desktop Themes plugin.
 
 pub mod aliases;
 pub mod color;
 pub mod css;
-pub mod elements;
-pub mod import;
-pub mod manifest;
-pub mod mobile;
+mod manifest;
 pub mod params;
 mod read;
 pub mod spec;
-pub mod store;
+mod store;
 
 pub use color::{
    Color,
@@ -36,11 +30,7 @@ pub use spec::{
 };
 pub use store::{
    InstalledTheme,
-   ThemeConfig,
    list_themes,
-   load_active_spec,
-   load_config,
    read_contained_theme,
-   save_config,
    valid_theme_file,
 };

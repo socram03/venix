@@ -40,17 +40,8 @@ let
     };
 in
 rec {
-  default = patcher;
-  patcher = buildCli "patcher" fullSource;
+  default = sigscan;
   sigscan = buildCli "sigscan" fullSource;
-  patcher-web = pkgs.callPackage ./patcher-web.nix {
-    inherit
-      fenix
-      version
-      cargoDeps
-      ;
-    src = fullSource;
-  };
   plugins = pkgs.callPackage ./plugins.nix {
     inherit fenix version;
     pluginPack = buildCli "plugin-pack" (

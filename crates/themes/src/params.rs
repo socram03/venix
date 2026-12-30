@@ -672,3 +672,16 @@ mod tests {
       );
    }
 }
+
+#[cfg(test)]
+mod color_tests {
+   use super::*;
+
+   #[test]
+   fn plugin_colors_round_trip() {
+      assert_eq!(parse_hex(" #0af "), Some([0, 170, 255]));
+      assert_eq!(parse_hex(&to_hex([1, 2, 3])), Some([1, 2, 3]));
+      assert_eq!(parse_hex("#ff0000ff"), None);
+      assert_eq!(parse_hex("#…"), None);
+   }
+}

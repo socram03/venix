@@ -49,58 +49,6 @@ let
       }
     )
   ) desktopBuilds;
-
-  androidLocators =
-    lib.mapAttrs'
-      (
-        abi: dir:
-        let
-          split = "config.${abi}";
-        in
-        lib.nameValuePair "locators-android-${abi}" (
-          pkgs.runCommand "sunbird-locators-android-${abi}"
-            {
-              apk = pkgs.fetchurl {
-                name = "discord-${toString pins.android.versionCode}-${split}.apk";
-                url = "${pins.android.url}${split}";
-                inherit (pins.android.splits.${split}) sha256;
-              };
-              nativeBuildInputs = [ pkgs.unzip ];
-            }
-            ''
-              unzip -p "$apk" lib/${dir}/libapp.so > host.so || true
-              [ -s host.so ] || unzip -p "$apk" lib/${dir}/liblibdiscord_wasm_host.so > host.so
-              mkdir "$out"
-              ${lib.getExe' sigscan "sigscan"} host.so check "$out/${toString pins.android.versionCode}"
-            ''
-        )
-      )
-      {
-        arm64_v8a = "arm64-v8a";
-        armeabi_v7a = "armeabi-v7a";
-      };
-
-  mobileColors = lib.mapAttrs' (
-    key: build:
-    lib.nameValuePair "mobile-colors-${key}" (
-      pkgs.runCommand "sunbird-mobile-colors-${key}"
-        {
-          apk = pkgs.fetchurl {
-            name = "discord-${key}.apk";
-            inherit (build) url sha256;
-          };
-          nativeBuildInputs = [ pkgs.unzip ];
-        }
-        ''
-          unzip -p "$apk" ${build.member} > host.so
-          ${lib.getExe' sigscan "sigscan"} host.so colors > colors
-          grep '^fits ' colors
-          grep -q '^fits yes' colors
-          mv colors "$out"
-        ''
-    )
-  ) (lib.importJSON ../scripts/mobile-colors.json);
-
 in
 {
   inherit
@@ -109,7 +57,5 @@ in
     tls
     desktopLocators
     desktopBuilds
-    androidLocators
-    mobileColors
     ;
 }

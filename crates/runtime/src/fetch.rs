@@ -106,14 +106,6 @@ pub(crate) fn send_plugin(
    permissions: &crate::permissions::Permissions,
    hosts: Option<&[String]>,
 ) -> Result<Response, FetchError> {
-   // Foundation's synchronous loader reports the final URL only after it
-   // has followed redirects. It cannot enforce a per-hop restriction.
-   if cfg!(target_os = "ios") && hosts.is_some() {
-      return Err(FetchError::Platform {
-         url:     request.url,
-         message: "restricted redirects unavailable on iOS".to_owned(),
-      });
-   }
    send_within(request, |url| {
       permissions.fetch(url) && permitted(url, hosts)
    })

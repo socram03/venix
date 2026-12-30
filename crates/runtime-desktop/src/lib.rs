@@ -6,7 +6,6 @@
 
 mod accessories;
 mod avatar_viewer;
-mod backdrop;
 mod badges;
 mod builtins;
 mod cache;
@@ -62,7 +61,6 @@ mod gpui_actions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
 mod gpui_font;
-mod gpui_theme;
 mod headers;
 mod health;
 mod highlight;
@@ -73,11 +71,11 @@ mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
 mod located;
-mod looks;
 pub mod mana_theme;
 mod masked_link;
 mod managed;
 mod markup;
+mod plugin_hooks;
 mod members;
 mod message;
 #[cfg(x86_desktop)] mod message_fade;
@@ -97,6 +95,7 @@ mod ready;
 mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod redraw;
+mod renderer;
 #[cfg(windows)]
 mod restart;
 mod roles;
@@ -177,6 +176,7 @@ use phoenix_runtime::{
    IconSpec,
    Look,
    LookError,
+   ThemeInfo,
    MenuTarget,
    MenuSide,
    MountSlot,
@@ -193,7 +193,6 @@ use phoenix_runtime::{
    ShortcutSpec,
    SoundSource,
    Started,
-   ThemeInfo,
    Tweak,
    UiRefusal,
    WasmAction,
@@ -226,10 +225,7 @@ use phoenix_runtime::{
    },
 };
 use phoenix_sigs::{
-   locate::{
-      Family,
-      pending,
-   },
+   locate::pending,
    registry::GatewayRegistry,
 };
 use rquickjs::{
@@ -522,6 +518,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       require,
    };
 
+   safe_mode::begin(home);
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
@@ -628,7 +625,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if X86_CODE {
       views::install(&ix);
    }
-   feature("spotify", || spotify::install(&ix));
+   plugin_hooks::install(home, &image, &ix);
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("forward", || forward::install(&ix));
    feature("delete_confirm", || delete_confirm::install(&image, &ix));
@@ -648,21 +645,16 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("stream", || stream::install(&image, &ix));
    #[cfg(all(windows, target_arch = "x86_64"))]
    feature("stream_source", || stream_source::install_sound(&image, &ix));
-   feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
-   feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
-   feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
-   feature("sound_volume", || sound_volume::install(&image, &ix));
-   feature("custom_sounds", || custom_sounds::install(&image, &ix));
    #[cfg(windows)]
    feature("idle_timeout", idle_timeout::windows::install);
-   feature("gpui_font", || gpui_font::install(&image, &ix));
-   feature("mana_theme", || mana_theme::install(&image, &ix));
-   feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   #[cfg(windows)]
+   feature("font_fallback", gpui_font::install_fallback);
+   feature("renderer", || renderer::install(&image, &ix));
    health::record(
       "element_rules",
       health::Kind::Feature,
@@ -713,7 +705,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       });
       feature("pending_delete", || {
          match located::get("pending::pending_delete", || {
-            pending::pending_delete(&ix, Family::Desktop)
+            pending::pending_delete(&ix)
          }) {
             Ok(found) => {
                // SAFETY: `found` is of this client, whose threads have not
@@ -762,8 +754,6 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-   safe_mode::begin(&home);
-   mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
    let prepared = PREPARED
@@ -1564,52 +1554,46 @@ impl Platform for Desktop {
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
-      if !gpui_theme::is_supported() {
+      if !mana_theme::is_supported() {
          return Err(LookError::NotOnThisPlatform);
       }
-      Ok(gpui_theme::list(&looks::themes_dir())
+      Ok(phoenix_themes::list_themes(&themes_dir())
          .into_iter()
          .map(|theme| {
             ThemeInfo {
                file:        theme.file,
-               name:        theme.name,
-               description: theme.description,
-               author:      theme.author,
+               name:        theme.meta.name,
+               description: theme.meta.description,
+               author:      theme.meta.author,
             }
          })
          .collect())
    }
 
    fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
-      let owner = looks::Owner::Wasm(id);
       match look {
-         Look::ThemeFile(file) => looks::apply_file(owner, file).map_err(LookError::Failed),
-         Look::ThemeCss(css) => {
-            if !gpui_theme::is_supported() {
-               return Err(LookError::NotOnThisPlatform);
-            }
-            looks::set_css(owner, css)
-               .then_some(())
-               .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
-         },
-         Look::Fonts { main, mono } => {
-            if !gpui_font::is_supported() {
-               return Err(LookError::NotOnThisPlatform);
-            }
-            looks::set_fonts(owner, main, mono);
+         Look::Fonts { main, mono } if gpui_font::is_supported() => {
+            gpui_font::set(id, main, mono);
             Ok(())
          },
+         Look::ThemeFile(file) if mana_theme::is_supported() => {
+            let css = phoenix_themes::read_contained_theme(&themes_dir(), file)
+               .map_err(LookError::Failed)?;
+            let spec =
+               phoenix_themes::ThemeSpec::parse_file(file, &css).map_err(LookError::Failed)?;
+            mana_theme::apply(id, &spec, Some(file.clone())).map_err(LookError::Failed)
+         },
+         Look::ThemeCss(css) if mana_theme::is_supported() => {
+            mana_theme::apply(id, &phoenix_themes::ThemeSpec::parse_css(css), None)
+               .map_err(LookError::Failed)
+         },
+         _ => Err(LookError::NotOnThisPlatform),
       }
    }
 
    fn drop_look(&self, id: u64) {
-      looks::release(&looks::Owner::Wasm(id));
-   }
-
-   fn open_themes_folder(&self) -> Result<(), LookError> {
-      let dir = looks::themes_dir();
-      std::thread::spawn(move || gpui_theme::open_dir(&dir));
-      Ok(())
+      mana_theme::release(id);
+      gpui_font::release(id);
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
@@ -1617,6 +1601,11 @@ impl Platform for Desktop {
          return Err(LookError::NotOnThisPlatform);
       }
       Ok(gpui_font::families())
+   }
+
+   fn open_themes_folder(&self) -> Result<(), LookError> {
+      open_themes_folder();
+      Ok(())
    }
 
    fn restart(&self) -> Result<(), LookError> {
@@ -1633,7 +1622,7 @@ impl Platform for Desktop {
          return shortcuts::linux::query_window_input(target);
       }
       match what {
-         "draw-hooked" => Some(gpui_theme::draw_hooked().to_string()),
+         "draw-hooked" => Some(renderer::draw_hooked().to_string()),
          "frames" => Some(frames::available().to_string()),
          _ => None,
       }
@@ -1710,10 +1699,6 @@ impl Platform for Desktop {
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
-      // The start thread usually gets here before Discord's first frame, so a
-      // hidden saved theme doesn't flash.
-      looks::follow_theme_plugins();
-      backdrop::started();
       let Some(state) = phoenix_runtime::state() else {
          return;
       };
@@ -1745,18 +1730,19 @@ impl Platform for Desktop {
          );
       }
       std::thread::spawn(move || discord_version::check(&state.home));
-      match phoenix_ui_desktop::claim_links() {
-         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-         Err(err) => log::info!("discord links stay with Discord: {err}"),
-      }
-      match phoenix_ui_desktop::claim_startup() {
-         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-         Err(err) => log::info!("discord startup stays with Discord: {err}"),
+      let config = config::load();
+      #[cfg(windows)]
+      if config.redirect_discord {
+         if let Err(err) = phoenix_ui_desktop::claim_links() {
+            log::info!("discord links stay with Discord: {err}");
+         }
+         if let Err(err) = phoenix_ui_desktop::claim_startup() {
+            log::info!("discord startup stays with Discord: {err}");
+         }
       }
       // Read before an update this start installs replaces what it compares.
       let _ = managed::applied();
       composer::buttons::sync_anonymise_plugin();
-      let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
             phoenix_runtime::update::check_and_notify();
@@ -1771,13 +1757,8 @@ impl Platform for Desktop {
    }
 
    fn plugins_changed(&self) {
-      looks::follow_theme_plugins();
-      backdrop::check_soon();
+      plugin_hooks::plugins_changed();
       composer::buttons::sync_anonymise_plugin();
-   }
-
-   fn backdrop_changed(&self) {
-      backdrop::changed();
    }
 
    fn refresh(&self) {
@@ -1964,32 +1945,6 @@ impl Platform for Desktop {
             });
             Some(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
          },
-         ("POST", "/themes/reload") => {
-            #[derive(serde::Serialize)]
-            struct ReloadReply {
-               reloaded: bool,
-               active:   bool,
-            }
-            if mana_theme::is_supported() {
-               match mana_theme::reload_active() {
-                  Ok(reloaded) => {
-                     Some(remote::ok_json(&ReloadReply {
-                        reloaded: reloaded.is_some(),
-                        active:   reloaded.unwrap_or(false),
-                     }))
-                  },
-                  Err(err) => Some(remote::err("400 Bad Request", &err)),
-               }
-            } else {
-               Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ))
-            }
-         },
-         (method @ ("GET" | "POST"), "/themes/quick-css") => {
-            Some(quick_css_route(method, &request.body))
-         },
          (m, p) if p.starts_with("/themes/elements") => elements_route(m, p, &request.body),
          (method @ ("GET" | "POST"), "/gpui/actions") => Some(gpui_actions(method, &request.body)),
          #[cfg(all(target_os = "macos", debug_assertions))]
@@ -2004,14 +1959,12 @@ impl Platform for Desktop {
       if cfg!(all(target_os = "macos", debug_assertions)) {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
           GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
-          POST /themes/reload, GET /themes/quick-css, \
-          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions, GET /ui/screen, \
+          GET /gpui/actions, POST /gpui/actions, GET /ui/screen, \
           POST /ui/input"
       } else {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
           GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
-          POST /themes/reload, GET /themes/quick-css, \
-          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions"
+          GET /gpui/actions, POST /gpui/actions"
       }
    }
 
@@ -2171,12 +2124,12 @@ impl Platform for Desktop {
    fn decorator_added(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
       // The hook that grays pictures goes in and out at a flush.
-      mana_theme::request_apply();
+      elements::request_apply();
    }
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
-      mana_theme::request_apply();
+      elements::request_apply();
    }
 
    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
@@ -2411,41 +2364,29 @@ fn gpui_actions(_method: &str, _body: &[u8]) -> remote::Reply {
    )
 }
 
-/// The debug shell's `/themes/quick-css` routes.
-fn quick_css_route(method: &str, body: &[u8]) -> remote::Reply {
-   #[derive(serde::Serialize)]
-   struct QuickCssReply {
-      quick_css: String,
-   }
-   #[derive(serde::Deserialize)]
-   struct QuickCssBody {
-      css: String,
-   }
-   #[derive(serde::Serialize)]
-   struct QuickCssSaved {
-      saved: bool,
-   }
-   if method == "GET" {
-      return remote::ok_json(&QuickCssReply {
-         quick_css: mana_theme::quick_css(),
-      });
-   }
-   if !mana_theme::is_supported() {
-      return remote::err(
-         "503 Service Unavailable",
-         "themes are not supported on this build",
-      );
-   }
-   let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(body) else {
-      return remote::err(
-         "400 Bad Request",
-         "expected JSON body {\"css\": \"...\"}",
-      );
+fn themes_dir() -> PathBuf {
+   phoenix_runtime::state().map_or_else(
+      || PathBuf::from("themes"),
+      |state| state.plugins_dir().with_file_name("themes"),
+   )
+}
+
+fn open_themes_folder() {
+   let dir = themes_dir();
+   std::thread::spawn(move || open_dir(&dir));
+}
+
+/// Run off the UI thread so the opener can exit and be reaped.
+fn open_dir(dir: &std::path::Path) {
+   let _ = std::fs::create_dir_all(dir);
+   let opener = if cfg!(windows) {
+      "explorer"
+   } else if cfg!(target_os = "macos") {
+      "open"
+   } else {
+      "xdg-open"
    };
-   match mana_theme::set_quick_css(&parsed.css) {
-      Ok(()) => remote::ok_json(&QuickCssSaved { saved: true }),
-      Err(err) => remote::err("409 Conflict", &err),
-   }
+   let _ = std::process::Command::new(opener).arg(dir).status();
 }
 
 /// The debug shell's `/themes/elements` routes.

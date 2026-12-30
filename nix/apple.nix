@@ -25,15 +25,12 @@ let
       stable.cargo
       stable.clippy
       stable.rustc
-      targets.aarch64-apple-ios.stable.rust-std
-      targets.aarch64-apple-ios-sim.stable.rust-std
       targets.x86_64-apple-darwin.stable.rust-std
     ];
 
   craneLib = ((crane.mkLib pkgs).overrideToolchain (_: toolchain)).overrideScope (
     _: _: {
-      # The default darwin stdenv points SDKROOT and DEVELOPER_DIR at nixpkgs' SDK, which has no
-      # iOS platform.
+      # Use the builder's pinned Xcode.
       stdenvSelector = p: p.stdenvNoCC;
     }
   );
@@ -78,29 +75,24 @@ let
   check =
     {
       name,
-      roots ? [ "phoenix-loader" ],
-      os,
+      roots,
       profile,
       cargoExtraArgs,
       buildPhaseCargoCommand,
       env ? { },
       tests ? false,
-      # The library under target/ to keep, for device tests and the site.
+      # Keep the loader for live checks.
       loader ? null,
       # The program under target/ to keep.
       bin ? null,
-      # Exported for the final crates only, so a new version reuses the cached dependencies.
-      stamp ? { },
-      # Ad-hoc signs the loader. The linker's signature loads, but AMFI logs a complaint about it.
-      sign ? false,
     }:
     let
-      # stdenv exports its own MACOSX_DEPLOYMENT_TARGET, so these go in after its setup.
       args = common // {
         inherit cargoExtraArgs;
         CARGO_PROFILE = profile;
         # Builds the dependencies' test targets too, so `cargo test` finds them cached.
         doCheck = tests;
+        # Set deployment targets after stdenv has applied its defaults.
         preConfigure =
           common.preConfigure
           + lib.concatStrings (lib.mapAttrsToList (name: value: "export ${name}=${value}\n") env);
@@ -110,71 +102,20 @@ let
       args
       # Clippy's dependency builds don't match `cargo check`'s, so the cached deps come from it.
       // members.cached craneLib (args // { cargoCheckCommand = "cargoWithProfile clippy"; }) {
-        inherit roots os;
+        inherit roots;
         config = false;
       }
       // {
         pname = "phoenix-${name}";
-        preConfigure =
-          args.preConfigure
-          + lib.concatStrings (lib.mapAttrsToList (name: value: "export ${name}=${value}\n") stamp);
         inherit buildPhaseCargoCommand;
         doInstallCargoArtifacts = false;
         installPhaseCommand =
           "mkdir -p $out\n"
           + lib.optionalString (bin != null) "install -Dm755 target/${bin} $out/bin/${baseNameOf bin}\n"
-          + lib.optionalString (loader != null) "install -Dm644 target/${loader} $out/lib/${baseNameOf loader}\n"
-          + lib.optionalString sign "codesign --force --sign - $out/lib/${baseNameOf loader}";
+          + lib.optionalString (loader != null) "install -Dm644 target/${loader} $out/lib/${baseNameOf loader}\n";
       }
     );
-
-  loaderTargets = {
-    ios = {
-      os = "ios";
-      triple = "aarch64-apple-ios";
-      env.IPHONEOS_DEPLOYMENT_TARGET = "16.0";
-    };
-    simulator = {
-      os = "ios";
-      triple = "aarch64-apple-ios-sim";
-      env.IPHONEOS_DEPLOYMENT_TARGET = "18.0";
-    };
-    macos-arm64 = macos "aarch64";
-    macos-x86_64 = macos "x86_64";
-  };
-  macos = arch: {
-    os = "macos";
-    triple = "${arch}-apple-darwin";
-    env.MACOSX_DEPLOYMENT_TARGET = "13.0";
-  };
 in
 {
   inherit check;
-  loader =
-    target:
-    {
-      name,
-      profile ? "release",
-      clippy ? false,
-      stamp ? { },
-      sign ? false,
-    }:
-    let
-      inherit (loaderTargets.${target}) os triple env;
-    in
-    check {
-      inherit
-        name
-        profile
-        os
-        env
-        stamp
-        sign
-        ;
-      cargoExtraArgs = "--locked --target ${triple} -p phoenix-loader";
-      loader = "${triple}/${profile}/libphoenix.dylib";
-      buildPhaseCargoCommand =
-        lib.optionalString clippy "cargoWithProfile clippy $cargoExtraArgs\n"
-        + "cargoWithProfile build $cargoExtraArgs";
-    };
 }

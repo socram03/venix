@@ -22,9 +22,9 @@ use phoenix_runtime::{
 use super::{
    Action,
    DesktopCompat,
+   plugin_controls,
    run,
    supports_accessories,
-   themes,
 };
 use crate::modal::{
    ModalButton,
@@ -75,7 +75,7 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       open.opened += 1;
       open.select = None;
    }
-   let tree = themes::next_tree();
+   let tree = plugin_controls::next_tree();
    if let Some(spec) = page(name, tree) {
       crate::modal::prime_page(&spec, app, window);
       let free = Arc::new(move || crate::modal::recycle_page_later(None, &[tree]));
@@ -192,7 +192,7 @@ fn page_spec(plugin: &phoenix_runtime::PluginInfo, tree: u64) -> PageModalSpec {
                &plugin.name,
                setting,
                tree,
-               index * themes::KEYS,
+               index * plugin_controls::KEYS,
             ));
          }
          sections.push(ModalSection::SettingsEnd);
@@ -424,7 +424,7 @@ fn setting_section(
 ) -> ModalSection {
    let (plugin, key) = (plugin.to_owned(), setting.key.clone());
    let labelled =
-      |title, control| themes::labelled(node, title, setting.description.as_deref(), control);
+      |title, control| plugin_controls::labelled(node, title, setting.description.as_deref(), control);
    match &setting.control {
       Control::Switch(checked) => {
          ModalSection::Switch {
@@ -472,9 +472,9 @@ fn setting_section(
          min,
          max,
          step,
-      } if themes::can_slide(*min, *max, *step) => {
+      } if plugin_controls::can_slide(*min, *max, *step) => {
          let (min, max, step) = (*min, *max, *step);
-         let slider = themes::slider(node, *value, min, max, step);
+         let slider = plugin_controls::slider(node, *value, min, max, step);
          tree_section(
             &plugin,
             setting,
@@ -484,12 +484,12 @@ fn setting_section(
                let value = text.parse::<f64>().ok()?;
                value
                   .is_finite()
-                  .then(|| Chosen::Number(themes::snap_step(value, min, max, step)))
+                  .then(|| Chosen::Number(plugin_controls::snap_step(value, min, max, step)))
             },
          )
       },
       Control::Color(value) => {
-         let swatch = themes::color(node, value.clone(), [0; 3]);
+         let swatch = plugin_controls::color(node, value.clone(), [0; 3]);
          tree_section(
             &plugin,
             setting,
@@ -821,7 +821,7 @@ mod tests {
    }
 
    #[test]
-   fn color_uses_the_theme_swatch_and_field() {
+   fn color_uses_the_swatch_and_field() {
       let setting = phoenix_runtime::Setting {
          key:         "accent".into(),
          title:       "Accent".into(),
